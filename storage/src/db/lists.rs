@@ -4,6 +4,7 @@ use std::sync::MutexGuard;
 
 
 use crate::db::{Db, value::RedisValue, Namespace};
+use crate::db::errors::ERR_WRONGTYPE;
 
 impl Db {
     /// Inserts values at the head of the list. Returns the new length.
@@ -18,6 +19,57 @@ impl Db {
         self.push_with_handoff(db_index, key, values, |entry, vals| {
             entry.rpush(vals)
         })
+    }
+
+    /// Returns the elements between `start` and `stop` (inclusive).
+    /// A missing key is treated as an empty list.
+    pub(crate) fn lrange(&self, db_index: usize, key: &[u8], start: i64, stop: i64) -> Result<Vec<Bytes>, String> {
+        let namespace = self.lock_namespace(db_index);
+
+        let list = match namespace.entries.get(key) {
+            Some(RedisValue::List(list)) => list,
+            Some(_) => return Err(ERR_WRONGTYPE.to_string()),
+            None => return Ok(Vec::new()),
+        };
+
+        match Self::resolve_range(list.len(), start, stop) {
+            // Bytes::clone is cheap (reference counted), so copying the slice out is fine.
+            Some((from, to)) => Ok(list.range(from..=to).cloned().collect()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Returns the length of the list. A missing key has length 0.
+    pub(crate) fn llen(&self, db_index: usize, key: &[u8]) -> Result<usize, String> {
+        let namespace = self.lock_namespace(db_index);
+
+        match namespace.entries.get(key) {
+            Some(RedisValue::List(list)) => Ok(list.len()),
+            Some(_) => Err(ERR_WRONGTYPE.to_string()),
+            None => Ok(0),
+        }
+    }
+
+    /// Helper: Converts Redis-style (possibly negative) indices into a valid
+    /// inclusive range `(from, to)` for a list of length `len`.
+    /// Returns None when the range is empty.
+    ///
+    /// Rules (same as real Redis):
+    ///   - Negative index counts from the end: -1 is the last element.
+    ///   - `start` below 0 is clamped to 0.
+    ///   - `stop` past the end is clamped to the last element.
+    ///   - If `start > stop` or `start` is past the end, the range is empty.
+    pub(crate) fn resolve_range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
+        let len = len as i64;
+
+        let start = if start < 0 { (len + start).max(0) } else { start };
+        let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };
+
+        if len == 0 || start > stop || start >= len {
+            return None;
+        }
+
+        Some((start as usize, stop as usize))
     }
 
     // A shared, lock-free helper for popping and garbage collection

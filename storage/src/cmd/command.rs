@@ -14,6 +14,8 @@ use crate::cmd::select;
 use crate::cmd::exists;
 use crate::cmd::lpush;
 use crate::cmd::rpush;
+use crate::cmd::lrange;
+use crate::cmd::llen;
 use crate::cmd::blpop;
 use crate::cmd::brpop;
 
@@ -25,6 +27,8 @@ pub enum Command {
     Select(select::Select),
     LPush(lpush::LPush),
     RPush(rpush::RPush),
+    LRange(lrange::LRange),
+    LLen(llen::LLen),
     BlPop(blpop::BlPop),
     BrPop(brpop::BrPop),
     Unknown(String),
@@ -43,7 +47,6 @@ impl Command {
         let cmd_frame = Self::get_cmd_frame(&mut iter)?;
         // Convert the command name to a UTF-8 string to perform case-insensitive routing.
         let cmd_name = Self::extract_string(cmd_frame)?.to_uppercase();
-        println!("Routing command: {}", cmd_name);
 
         match cmd_name.as_str() {
             "PING" => Ok(Command::Ping(ping::Ping::parse(&mut iter)?)),
@@ -53,6 +56,8 @@ impl Command {
             "SELECT" => Ok(Command::Select(select::Select::parse(&mut iter)?)),
             "LPUSH" => Ok(Command::LPush(lpush::LPush::parse(&mut iter)?)),
             "RPUSH" => Ok(Command::RPush(rpush::RPush::parse(&mut iter)?)),
+            "LRANGE" => Ok(Command::LRange(lrange::LRange::parse(&mut iter)?)),
+            "LLEN" => Ok(Command::LLen(llen::LLen::parse(&mut iter)?)),
             "BLPOP" => Ok(Command::BlPop(blpop::BlPop::parse(&mut iter)?)),
             "BRPOP" => Ok(Command::BrPop(brpop::BrPop::parse(&mut iter)?)),
             _ => Ok(Command::Unknown(cmd_name)),
@@ -69,6 +74,8 @@ impl Command {
             Command::Select(cmd) => cmd.execute(db, current_db, is_new_session).await,
             Command::LPush(cmd) => cmd.execute(db, *current_db).await,
             Command::RPush(cmd) => cmd.execute(db, *current_db).await,
+            Command::LRange(cmd) => cmd.execute(db, *current_db).await,
+            Command::LLen(cmd) => cmd.execute(db, *current_db).await,
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::Unknown(cmd_name) => Frame::Error(format!("ERR unknown command '{}'", cmd_name)),

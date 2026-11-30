@@ -8,6 +8,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use bytes::Bytes;
 use common::Ring;
 
 /// Shared by every connection task on this node.
@@ -54,7 +55,6 @@ impl NodeView {
         Arc::new(RwLock::new(NodeView { self_addr, ring }))
     }
 
-
     pub fn self_addr(&self) -> &str {
         &self.self_addr
     }
@@ -94,6 +94,26 @@ impl NodeView {
     }
 }
 
+/// Runs `f` only if this node owns every key in `keys`, and keeps holding the
+/// ring's read lock until `f` returns.
+///
+/// Every keyed command touches data through this. `MRC.SETRING` needs the
+/// write lock, so it can only happen before the check or after `f` is done,
+/// never in between. Without that, a ring change could land right after we
+/// said "yes, I own this key" and the write would go to a node that no longer
+/// owns it (rule 3 in the roadmap).
+///
+/// `f` is a plain closure, not async, so it can't `.await` while holding the
+/// lock. Lock order is always ring first, then namespace (inside `f`).
+pub fn with_owned_keys<R>(view: &SharedView, keys: &[Bytes], f: impl FnOnce() -> R) -> Result<R, String> {
+    let view = view.read().unwrap();
+    for key in keys {
+        view.check_owner(key)?;
+    }
+    Ok(f())
+    // `view` (the read guard) is dropped here, after `f` has finished.
+}
+
 /// The error a node sends for a key it doesn't own.
 pub fn moved_error(epoch: u64) -> String {
     format!("MOVED {epoch}")
@@ -130,6 +150,30 @@ mod tests {
         let theirs = key_owned_by(view.ring(), B);
         assert_eq!(view.check_owner(&mine), Ok(()));
         assert_eq!(view.check_owner(&theirs), Err("MOVED 1".to_string()));
+    }
+
+    #[test]
+    fn test_with_owned_keys_refuses_if_any_key_is_not_ours() {
+        let view = NodeView::shared(A);
+        view.write().unwrap().install_ring(Ring::new(1, 128, [A, B]));
+        let mine = Bytes::from(key_owned_by(view.read().unwrap().ring(), A));
+        let theirs = Bytes::from(key_owned_by(view.read().unwrap().ring(), B));
+
+        assert_eq!(with_owned_keys(&view, &[mine.clone()], || "ran"), Ok("ran"));
+        assert_eq!(with_owned_keys(&view, &[mine, theirs], || "ran"), Err("MOVED 1".to_string()));
+    }
+
+    #[test]
+    fn test_ring_cannot_change_while_a_command_runs() {
+        let view = NodeView::single_node(A);
+        with_owned_keys(&view, &[Bytes::from("k")], || {
+            // This is where the read or write happens. A SETRING needs the
+            // write lock, and it can't get it until we're done.
+            assert!(view.try_write().is_err());
+        })
+        .unwrap();
+        // Once the command is finished, the ring can change again.
+        assert!(view.try_write().is_ok());
     }
 
     #[test]

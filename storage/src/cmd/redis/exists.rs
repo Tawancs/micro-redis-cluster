@@ -4,6 +4,7 @@ use std::vec::IntoIter;
 use common::frame::Frame;
 use crate::db::Db;
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 #[derive(Debug)]
 pub struct Exists {
@@ -23,13 +24,14 @@ impl Exists {
         Ok(Exists { keys })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {
-        let mut count = 0;
-        for key in self.keys {
-            if db.exists(current_db, &key) {
-                count += 1;
-            }
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        // Every key must be ours. The router sends each key to its own owner.
+        let result = with_owned_keys(view, &self.keys, || {
+            self.keys.iter().filter(|key| db.exists(current_db, key)).count()
+        });
+        match result {
+            Ok(count) => Frame::Integer(count as i64),
+            Err(e) => Frame::Error(e),
         }
-        Frame::Integer(count)
     }
 }

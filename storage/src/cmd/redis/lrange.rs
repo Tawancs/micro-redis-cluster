@@ -1,10 +1,12 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
+use std::slice;
 
 use common::frame::Frame;
 use crate::db::Db;
 use crate::db::errors::ERR_NOT_INTEGER;
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 /// LRANGE key start stop
 /// Returns the elements of the list between `start` and `stop` (both inclusive).
@@ -30,8 +32,11 @@ impl LRange {
         Ok(LRange { key, start, stop })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {
-        match db.lrange(current_db, &self.key, self.start, self.stop) {
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        let result = with_owned_keys(view, slice::from_ref(&self.key), || {
+            db.lrange(current_db, &self.key, self.start, self.stop)
+        });
+        match result.and_then(|r| r) {
             Ok(items) => Frame::Array(items.into_iter().map(Frame::Bulk).collect()),
             Err(err_msg) => Frame::Error(err_msg),
         }

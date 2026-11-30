@@ -1,9 +1,11 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
+use std::slice;
 
 use crate::db::{Db};
 use common::frame::Frame;
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 #[derive(Debug)]
 pub struct Set {
@@ -23,8 +25,11 @@ impl Set {
         Ok(Set { key, value })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {        
-        db.set(current_db, self.key, self.value);
-        Frame::Simple("OK".to_string())
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        let Set { key, value } = self;
+        match with_owned_keys(view, slice::from_ref(&key), || db.set(current_db, key.clone(), value)) {
+            Ok(()) => Frame::Simple("OK".to_string()),
+            Err(e) => Frame::Error(e),
+        }
     }
 }

@@ -60,17 +60,17 @@ impl Command {
     }
 
     /// Execute the command.
-    pub async fn execute(self, db: &Db, view: &SharedView, current_db: &mut usize, is_new_session: bool) -> Frame{
+        pub async fn execute(self, db: &Db, view: &SharedView, current_db: &mut usize, is_new_session: bool) -> Frame {
         match self {
             Command::Ping(cmd) => cmd.execute().await,
-            Command::Get(cmd) => cmd.execute(db, *current_db).await,
-            Command::Set(cmd) => cmd.execute(db, *current_db).await,
-            Command::Exists(cmd) => cmd.execute(db, *current_db).await,
+            Command::Get(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::Set(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::Exists(cmd) => cmd.execute(db, view, *current_db).await,
             Command::Select(cmd) => cmd.execute(db, current_db, is_new_session).await,
-            Command::LPush(cmd) => cmd.execute(db, *current_db).await,
-            Command::RPush(cmd) => cmd.execute(db, *current_db).await,
-            Command::LRange(cmd) => cmd.execute(db, *current_db).await,
-            Command::LLen(cmd) => cmd.execute(db, *current_db).await,
+            Command::LPush(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::RPush(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::LRange(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::LLen(cmd) => cmd.execute(db, view, *current_db).await,
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::MrcRing(cmd) => cmd.execute(view),

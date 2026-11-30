@@ -1,9 +1,11 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
+use std::slice;
 
 use common::frame::Frame;
 use crate::db::Db;
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 pub struct LPush {
     key: Bytes,
@@ -22,8 +24,10 @@ impl LPush {
         Ok(Self { key, values })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {
-        match db.lpush(current_db, self.key, self.values) {
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        let Self { key, values } = self;
+        let result = with_owned_keys(view, slice::from_ref(&key), || db.lpush(current_db, key.clone(), values));
+        match result.and_then(|r| r) {
             Ok(len) => Frame::Integer(len as i64),
             Err(e) => Frame::Error(e),
         }

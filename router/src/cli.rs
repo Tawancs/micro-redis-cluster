@@ -35,7 +35,7 @@ pub struct Args {
 }
 
 impl Args {
-    /// The static ring this router uses until Step 4 fetches it from the coordinator.
+    /// The static ring this router.
     pub fn ring(&self) -> Ring {
         Ring::new(STATIC_EPOCH, self.vnodes, self.nodes.iter().cloned())
     }

@@ -1,9 +1,11 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
+use std::slice;
 
 use common::frame::Frame;
 use crate::db::{Db};
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 #[derive(Debug)]
 pub struct Get {
@@ -22,8 +24,9 @@ impl Get {
         Ok(Get { key })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {
-        match db.get(current_db, &self.key) {
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        let result = with_owned_keys(view, slice::from_ref(&self.key), || db.get(current_db, &self.key));
+        match result.and_then(|r| r) {
             Ok(Some(value)) => Frame::Bulk(value),
             Ok(None) => Frame::Null,
             Err(err_msg) => Frame::Error(err_msg),

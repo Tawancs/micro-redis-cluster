@@ -9,7 +9,7 @@ use crate::db::{Db, BlockingAction};
 use crate::db::errors::{ERR_TIMEOUT_NEGATIVE, ERR_TIMEOUT_NOT_FLOAT};
 
 use crate::cmd::redis::{ping, get, set, select, exists, lpush, rpush, lrange, llen, blpop, brpop};
-use crate::cmd::internal::{ring as mrc_ring};
+use crate::cmd::internal::{keycount as mrc_keycount, ring as mrc_ring, setring as mrc_setring};
 
 pub enum Command {
     Ping(ping::Ping) ,
@@ -25,6 +25,8 @@ pub enum Command {
     BrPop(brpop::BrPop),
     Unknown(String),
     MrcRing(mrc_ring::MrcRing),
+    MrcSetRing(mrc_setring::MrcSetRing),
+    MrcKeyCount(mrc_keycount::MrcKeyCount),
 }
 
 impl Command {
@@ -55,25 +57,29 @@ impl Command {
             "BRPOP" => Ok(Command::BrPop(brpop::BrPop::parse(&mut iter)?)),
             // Internal cluster commands. The MRC. prefix keeps them apart from real Redis commands.
             "MRC.RING" => Ok(Command::MrcRing(mrc_ring::MrcRing::parse(&mut iter)?)),
+            "MRC.SETRING" => Ok(Command::MrcSetRing(mrc_setring::MrcSetRing::parse(&mut iter)?)),
+            "MRC.KEYCOUNT" => Ok(Command::MrcKeyCount(mrc_keycount::MrcKeyCount::parse(&mut iter)?)),
             _ => Ok(Command::Unknown(cmd_name)),
         }
     }
 
     /// Execute the command.
-    pub async fn execute(self, db: &Db, view: &SharedView, current_db: &mut usize, is_new_session: bool) -> Frame{
+        pub async fn execute(self, db: &Db, view: &SharedView, current_db: &mut usize, is_new_session: bool) -> Frame {
         match self {
             Command::Ping(cmd) => cmd.execute().await,
-            Command::Get(cmd) => cmd.execute(db, *current_db).await,
-            Command::Set(cmd) => cmd.execute(db, *current_db).await,
-            Command::Exists(cmd) => cmd.execute(db, *current_db).await,
+            Command::Get(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::Set(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::Exists(cmd) => cmd.execute(db, view, *current_db).await,
             Command::Select(cmd) => cmd.execute(db, current_db, is_new_session).await,
-            Command::LPush(cmd) => cmd.execute(db, *current_db).await,
-            Command::RPush(cmd) => cmd.execute(db, *current_db).await,
-            Command::LRange(cmd) => cmd.execute(db, *current_db).await,
-            Command::LLen(cmd) => cmd.execute(db, *current_db).await,
+            Command::LPush(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::RPush(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::LRange(cmd) => cmd.execute(db, view, *current_db).await,
+            Command::LLen(cmd) => cmd.execute(db, view, *current_db).await,
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::MrcRing(cmd) => cmd.execute(view),
+            Command::MrcSetRing(cmd) => cmd.execute(view),
+            Command::MrcKeyCount(cmd) => cmd.execute(db),
             Command::Unknown(cmd_name) => Frame::Error(format!("ERR unknown command '{}'", cmd_name)),
         }
     }

@@ -1,9 +1,11 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
+use std::slice;
 
 use common::frame::Frame;
 use crate::db::Db;
 use crate::cmd::command::Command;
+use crate::cluster::{SharedView, with_owned_keys};
 
 /// LLEN key
 /// Returns the length of the list, or 0 if the key does not exist.
@@ -24,8 +26,9 @@ impl LLen {
         Ok(LLen { key })
     }
 
-    pub async fn execute(self, db: &Db, current_db: usize) -> Frame {
-        match db.llen(current_db, &self.key) {
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
+        let result = with_owned_keys(view, slice::from_ref(&self.key), || db.llen(current_db, &self.key));
+        match result.and_then(|r| r) {
             Ok(len) => Frame::Integer(len as i64),
             Err(err_msg) => Frame::Error(err_msg),
         }

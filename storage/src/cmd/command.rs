@@ -2,7 +2,7 @@ use bytes::Bytes;
 use std::vec::IntoIter;
 use tokio::time;
 
-use crate::frame::Frame;
+use common::frame::Frame;
 
 use crate::db::{Db, BlockingAction};
 use crate::db::errors::{ERR_TIMEOUT_NEGATIVE, ERR_TIMEOUT_NOT_FLOAT};

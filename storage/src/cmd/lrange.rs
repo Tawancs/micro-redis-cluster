@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use std::vec::IntoIter;
 
-use crate::frame::Frame;
+use common::frame::Frame;
 use crate::db::Db;
 use crate::db::errors::ERR_NOT_INTEGER;
 use crate::cmd::command::Command;

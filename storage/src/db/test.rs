@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use crate::cmd::command::Command;
 use crate::db::Db;
-use crate::frame::Frame;
+use common::frame::Frame;
 use std::io::Cursor;
 
 /// Helper: Formats arbitrary byte arguments into a valid RESP2 wire frame.

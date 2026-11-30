@@ -5,7 +5,7 @@ use crate::cmd::command::Command;
 
 use crate::db::Db;
 
-use crate::frame::Frame;
+use common::frame::Frame;
 
 pub struct BrPop {
     keys: Vec<Bytes>,

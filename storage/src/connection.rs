@@ -6,7 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{timeout, Duration}; 
 
 use crate::db::Db;
-use crate::frame::{Frame, ParseError};
+use common::frame::{Frame, ParseError};
 use crate::cmd::command::Command;
 pub struct Connection {
     stream: TcpStream,

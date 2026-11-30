@@ -84,3 +84,63 @@ async fn test_node_serves_its_keys_and_refuses_the_others() {
     assert_eq!(send(&mut client, &["EXISTS", &mine, &theirs]).await, moved(1));
 }
  
+ #[tokio::test]
+async fn test_setring_turns_a_fresh_node_on() {
+    let (addr, _) = start_node(|_| None).await;
+    let me = addr.to_string();
+    let mut client = Client::connect(addr).await.unwrap();
+
+    // Fresh: refuses everything.
+    assert_eq!(send(&mut client, &["SET", "foo", "bar"]).await, moved(0));
+
+    // The coordinator gives it a ring where it is the only node.
+    assert_eq!(send(&mut client, &["MRC.SETRING", "1", "128", &me]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["SET", "foo", "bar"]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["GET", "foo"]).await, Frame::bulk("bar"));
+
+    // MRC.RING shows what was installed.
+    let ring = Ring::from_frame(&send(&mut client, &["MRC.RING"]).await).unwrap();
+    assert_eq!(ring, Ring::new(1, 128, [me.as_str()]));
+}
+
+#[tokio::test]
+async fn test_setring_ignores_older_epochs_and_accepts_retries() {
+    let (addr, view) = start_node(|me| Some(Ring::new(2, 128, [me]))).await;
+    let me = addr.to_string();
+    let mut client = Client::connect(addr).await.unwrap();
+
+    // Same epoch again (a coordinator retry): OK, nothing changes.
+    assert_eq!(send(&mut client, &["MRC.SETRING", "2", "128", &me, OTHER]).await, Frame::ok());
+    assert_eq!(view.read().unwrap().ring().nodes(), [me.clone()]);
+
+    // An older ring arriving late is refused and ignored.
+    assert!(matches!(
+        send(&mut client, &["MRC.SETRING", "1", "128", OTHER]).await,
+        Frame::Error(e) if e.starts_with("ERR stale ring")
+    ));
+    assert_eq!(view.read().unwrap().epoch(), 2);
+    assert_eq!(send(&mut client, &["SET", "foo", "bar"]).await, Frame::ok());
+}
+
+#[tokio::test]
+async fn test_setring_can_hand_every_key_away() {
+    let (addr, _) = start_node(|me| Some(Ring::new(1, 128, [me]))).await;
+    let mut client = Client::connect(addr).await.unwrap();
+    assert_eq!(send(&mut client, &["SET", "foo", "bar"]).await, Frame::ok());
+
+    // The node is removed: the new ring doesn't contain it, so it owns nothing.
+    assert_eq!(send(&mut client, &["MRC.SETRING", "2", "128", OTHER]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["GET", "foo"]).await, moved(2));
+}
+
+#[tokio::test]
+async fn test_setring_rejects_bad_arguments() {
+    let (addr, _) = start_node(|_| None).await;
+    let mut client = Client::connect(addr).await.unwrap();
+
+    for args in [&["MRC.SETRING"][..], &["MRC.SETRING", "1"], &["MRC.SETRING", "x", "128", "a:1"]] {
+        assert!(matches!(send(&mut client, args).await, Frame::Error(e) if e.starts_with("ERR")), "{args:?}");
+    }
+    // Nothing was installed.
+    assert_eq!(send(&mut client, &["GET", "foo"]).await, moved(0));
+}

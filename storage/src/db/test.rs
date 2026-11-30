@@ -249,3 +249,61 @@ async fn test_multiple_data_type_representations() {
         );
     }
 }
+
+// ==========================================
+// Db::with_data (atomic multi-key access)
+// ==========================================
+
+#[tokio::test]
+async fn test_with_data_removes_batch_atomically() {
+    let db = Db::new();
+    let mut current_db = 0;
+    for (k, v) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        let wire = encode_resp_command(&[b"SET", k.as_bytes(), v.as_bytes()]);
+        run_wire_command(&wire, &db, &mut current_db).await.unwrap();
+    }
+    let wire = encode_resp_command(&[b"RPUSH", b"list", b"x", b"y"]);
+    run_wire_command(&wire, &db, &mut current_db).await.unwrap();
+
+    // Remove a batch in one critical section and hand back what was removed.
+    let batch = [Bytes::from("a"), Bytes::from("list"), Bytes::from("missing")];
+    let removed: Vec<(Bytes, crate::db::RedisValue)> = db.with_data(0, |data| {
+        batch.iter().filter_map(|k| data.remove_entry(k)).collect()
+    });
+
+    assert_eq!(removed.len(), 2);
+    assert!(matches!(&removed[0], (k, crate::db::RedisValue::String(v)) if k == "a" && v == "1"));
+    assert!(matches!(&removed[1], (k, crate::db::RedisValue::List(l)) if k == "list" && l.len() == 2));
+
+    assert!(!db.exists(0, b"a"));
+    assert!(!db.exists(0, b"list"));
+    assert!(db.exists(0, b"b"));
+    assert!(db.exists(0, b"c"));
+}
+
+#[tokio::test]
+async fn test_with_data_is_scoped_to_one_namespace() {
+    let db = Db::new();
+    db.set(0, Bytes::from("k"), Bytes::from("db0"));
+    db.set(1, Bytes::from("k"), Bytes::from("db1"));
+
+    db.with_data(1, |data| data.clear());
+
+    assert_eq!(db.get(0, b"k"), Ok(Some(Bytes::from("db0"))));
+    assert_eq!(db.get(1, b"k"), Ok(None));
+    assert_eq!(db.with_data(0, |data| data.len()), 1);
+}
+
+#[tokio::test]
+async fn test_with_data_inserted_keys_are_visible_to_commands() {
+    // Migration's other half: the receiving node bulk-inserts keys.
+    let db = Db::new();
+    let mut current_db = 0;
+    db.with_data(0, |data| {
+        data.insert(Bytes::from("moved"), crate::db::RedisValue::String(Bytes::from("here")));
+    });
+
+    let wire = encode_resp_command(&[b"GET", b"moved"]);
+    let resp = run_wire_command(&wire, &db, &mut current_db).await.unwrap();
+    assert_eq!(resp, Frame::Bulk(Bytes::from("here")));
+}

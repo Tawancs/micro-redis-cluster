@@ -56,3 +56,51 @@ async fn test_inline_commands_over_tcp() {
     socket.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, expected);
 }
+
+#[tokio::test]
+async fn test_pipelined_commands_get_every_reply_in_order() {
+    let addr = start_server().await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+ 
+    // Many commands in one write: replies are buffered and flushed together.
+    let mut request = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..100 {
+        request.extend_from_slice(format!("SET k{i} v{i}\r\nGET k{i}\r\n").as_bytes());
+        let value = format!("v{i}");
+        expected.extend_from_slice(format!("+OK\r\n${}\r\n{value}\r\n", value.len()).as_bytes());
+    }
+    socket.write_all(&request).await.unwrap();
+ 
+    let mut reply = vec![0; expected.len()];
+    socket.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, expected);
+}
+ 
+#[tokio::test]
+async fn test_replies_before_a_blocking_command_are_not_held_back() {
+    let addr = start_server().await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    // BLPOP with timeout 0 blocks forever; PONG must still arrive.
+    socket.write_all(b"PING\r\nBLPOP empty 0\r\n").await.unwrap();
+ 
+    let mut reply = [0; 7];
+    tokio::time::timeout(std::time::Duration::from_secs(1), socket.read_exact(&mut reply))
+        .await
+        .expect("PONG was held back by the blocking command")
+        .unwrap();
+    assert_eq!(&reply, b"+PONG\r\n");
+}
+ 
+#[tokio::test]
+async fn test_replies_before_a_protocol_error_are_delivered() {
+    let addr = start_server().await;
+    let mut socket = TcpStream::connect(addr).await.unwrap();
+    // A good command, then garbage: we get PONG, then the server hangs up.
+    socket.write_all(b"PING\r\n*1\r\n?x\r\n").await.unwrap();
+ 
+    let mut reply = Vec::new();
+    socket.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, b"+PONG\r\n");
+}
+ 

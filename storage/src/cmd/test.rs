@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use crate::cmd::command::Command;
 use crate::db::Db;
-use crate::frame::{Frame, ParseError};
+use common::frame::{Frame, ParseError};
 use std::io::Cursor;
 
 /// Helper: Parses RESP wire bytes into a Frame, converts to Command, and executes it with default is_new_session = true.

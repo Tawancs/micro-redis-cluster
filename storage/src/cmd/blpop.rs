@@ -3,7 +3,7 @@ use std::vec::IntoIter;
 
 use crate::cmd::command::{Command};
 use crate::db::Db;
-use crate::frame::Frame;
+use common::frame::Frame;
 
 pub struct BlPop {
     keys: Vec<Bytes>,

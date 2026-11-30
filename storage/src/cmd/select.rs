@@ -1,7 +1,7 @@
 use std::str;
 use std::vec::IntoIter;
 
-use crate::frame::Frame;
+use common::frame::Frame;
 use crate::cmd::command::Command;
 use crate::db::{Db, errors};
 

@@ -1,14 +1,7 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Code shared by the storage nodes, the router and the coordinator.
+//!
+//! - [`frame`]: the RESP2 wire protocol (parsing and serializing).
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod frame;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use frame::{Frame, ParseError};

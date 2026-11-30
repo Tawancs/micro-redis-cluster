@@ -29,6 +29,8 @@ impl Connection {
         loop {
             // Parse a frame from the existing buffer
             match self.parse_frame() {
+                // An empty inline line is ignored, as in Redis.
+                Ok(Some(Frame::Array(args))) if args.is_empty() => continue,
                 Ok(Some(frame)) => {    
                     let response = match Command::from_frame(frame) {
                         Ok(cmd) => {
@@ -96,7 +98,8 @@ impl Connection {
     fn parse_frame(&mut self) -> Result<Option<Frame>, ParseError> {
         let mut cursor = Cursor::new(&self.buffer[..]);
         
-        match Frame::parse(&mut cursor) {
+        // parse_request also accepts inline commands like `PING\r\n` (for nc/telnet).
+        match Frame::parse_request(&mut cursor) {
             Ok(frame) => {
                 // Read the exact integer distance the cursor moved.
                 let bytes_consumed = cursor.position() as usize;

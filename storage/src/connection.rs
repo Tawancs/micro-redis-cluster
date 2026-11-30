@@ -2,14 +2,22 @@ use std::sync::Arc;
 use std::io::Cursor;
 use bytes::{BytesMut, Buf};
 use tokio::net::TcpStream;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::time::{timeout, Duration}; 
 
 use crate::db::Db;
 use common::frame::{Frame, ParseError};
 use crate::cmd::command::Command;
+ 
+/// A client connection that speaks RESP.
+///
+/// Writes are buffered. They're flushed automatically right before a read has
+/// to wait for the network (and before a blocking command waits), so a client
+/// that pipelines several commands gets all their replies in one go, and a
+/// client that sends one command at a time still gets each reply right away.
+/// Call [`Connection::flush`] if you write without reading afterward.
 pub struct Connection {
-    stream: TcpStream,
+    stream: BufWriter<TcpStream>,
     buffer: BytesMut,
     current_db: usize,
     is_new_session: bool,
@@ -18,7 +26,7 @@ pub struct Connection {
 impl Connection {
     pub fn new(stream: TcpStream) -> Self {
         Self {
-            stream,
+            stream: BufWriter::new(stream),
             buffer: BytesMut::with_capacity(4096),
             current_db: 0,
             is_new_session: true,
@@ -34,6 +42,14 @@ impl Connection {
                 Ok(Some(frame)) => {    
                     let response = match Command::from_frame(frame) {
                         Ok(cmd) => {
+                            // A blocking command may wait a long time, so send
+                            // the replies to earlier pipelined commands first.
+                            if matches!(cmd, Command::BlPop(_) | Command::BrPop(_)) {
+                                if let Err(e) = self.flush().await {
+                                    eprintln!("Client disconnected or fail to write response: {:?}", e);
+                                    return;
+                                }
+                            }
                             let is_exempt = cmd.is_exempt_from_session_lock();
                             let resp = cmd.execute(&db, &mut self.current_db, self.is_new_session).await;
                             if !is_exempt {
@@ -60,6 +76,8 @@ impl Connection {
                 }
                 Err(e) => {
                     eprintln!("Protocol error: {:?}", e); // Invalid RESP data.
+                    // Still deliver the replies to the commands before the bad one.
+                    let _ = self.flush().await;
                     return; // Drop the connection to prevent buffer corruption
                 }
             }
@@ -67,6 +85,13 @@ impl Connection {
     }
 
     async fn read_from_socket(&mut self) -> bool {
+        // Nothing complete is buffered, so we're about to wait.
+        // Send any pending replies first.
+        if let Err(e) = self.flush().await {
+            eprintln!("Client disconnected or fail to write response: {:?}", e);
+            return false;
+        }
+ 
         let read_future = self.stream.read_buf(&mut self.buffer);
 
         match timeout(Duration::from_secs(300), read_future).await {
@@ -86,13 +111,16 @@ impl Connection {
         }
     }
 
+    /// Queue a response to be sent. It goes out on the next flush.
     async fn write_response(&mut self, response: &Frame) -> std::io::Result<()> {
         let response_bytes = response.serialize();
-
         self.stream.write_all(&response_bytes).await?;
-        self.stream.flush().await?;
-
         Ok(())
+    }
+
+    /// Send every queued response now.
+    pub async fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush().await
     }
 
     fn parse_frame(&mut self) -> Result<Option<Frame>, ParseError> {

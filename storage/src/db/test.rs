@@ -1,8 +1,13 @@
 use bytes::Bytes;
 use crate::cmd::command::Command;
+use crate::cluster::{NodeView, SharedView};
 use crate::db::Db;
 use common::frame::Frame;
 use std::io::Cursor;
+
+fn test_view() -> SharedView {
+    NodeView::single_node("test")
+}
 
 /// Helper: Formats arbitrary byte arguments into a valid RESP2 wire frame.
 /// This allows testing raw binary data, non-UTF8 bytes, null bytes, and CRLF in payloads.
@@ -23,7 +28,8 @@ async fn run_wire_command(wire: &[u8], db: &Db, current_db: &mut usize) -> Resul
     let frame = Frame::parse(&mut cursor)
         .map_err(|e| format!("Frame parse error: {:?}", e))?;
     let command = Command::from_frame(frame)?;
-    Ok(command.execute(db, current_db, true).await)
+    let shared_view = test_view(); // Create a dummy SharedView for testing
+    Ok(command.execute(db, &shared_view, current_db, true).await)
 }
 
 /// Helper: Executes SET followed by GET over simulated RESP wire format,

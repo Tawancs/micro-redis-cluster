@@ -8,6 +8,7 @@ use tokio::time::{timeout, Duration};
 use crate::db::Db;
 use common::frame::{Frame, ParseError};
 use crate::cmd::command::Command;
+use crate::cluster::SharedView;
  
 /// A client connection that speaks RESP.
 ///
@@ -33,7 +34,7 @@ impl Connection {
         }
     }
 
-    pub async fn handle(&mut self, db: Arc<Db>) {
+    pub async fn handle(&mut self, db: Arc<Db>, view: SharedView) {
         loop {
             // Parse a frame from the existing buffer
             match self.parse_frame() {
@@ -51,7 +52,7 @@ impl Connection {
                                 }
                             }
                             let is_exempt = cmd.is_exempt_from_session_lock();
-                            let resp = cmd.execute(&db, &mut self.current_db, self.is_new_session).await;
+                            let resp = cmd.execute(&db, &view, &mut self.current_db, self.is_new_session).await;
                             if !is_exempt {
                                 self.is_new_session = false;
                             }

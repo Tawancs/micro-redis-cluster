@@ -1,8 +1,14 @@
 use bytes::Bytes;
+use crate::cluster::{NodeView, SharedView};
 use crate::cmd::command::Command;
 use crate::db::Db;
 use common::frame::{Frame, ParseError};
 use std::io::Cursor;
+
+/// Helper: A node that owns every key, so these tests only exercise the commands.
+fn test_view() -> SharedView {
+    NodeView::single_node("test")
+}
 
 /// Helper: Parses RESP wire bytes into a Frame, converts to Command, and executes it with default is_new_session = true.
 async fn execute_wire_command(wire_bytes: &[u8], db: &Db, current_db: &mut usize) -> Result<Frame, String> {
@@ -20,7 +26,7 @@ async fn execute_wire_command_with_session(
     let frame = Frame::parse(&mut cursor)
         .map_err(|e| format!("Frame parse error: {:?}", e))?;
     let command = Command::from_frame(frame)?;
-    Ok(command.execute(db, current_db, is_new_session).await)
+    Ok(command.execute(db, &test_view(), current_db, is_new_session).await)
 }
 
 // ==========================================
@@ -119,6 +125,7 @@ async fn test_get_nonexistent_key() {
 async fn test_set_binary_safety() {
     let db = Db::new();
     let mut current_db = 0;
+    let shared_view = test_view();
 
     let bin_key = Bytes::from_static(&[0x00, 0x01, 0xFF, 0xFE]);
     let bin_val = Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
@@ -129,7 +136,7 @@ async fn test_set_binary_safety() {
         Frame::Bulk(bin_val.clone()),
     ]);
     let cmd = Command::from_frame(frame).unwrap();
-    let resp = cmd.execute(&db, &mut current_db, true).await;
+    let resp = cmd.execute(&db, &shared_view, &mut current_db, true).await;
     assert_eq!(resp, Frame::Simple("OK".to_string()));
 
     let get_frame = Frame::Array(vec![
@@ -137,7 +144,7 @@ async fn test_set_binary_safety() {
         Frame::Bulk(bin_key),
     ]);
     let get_cmd = Command::from_frame(get_frame).unwrap();
-    let get_resp = get_cmd.execute(&db, &mut current_db, true).await;
+    let get_resp = get_cmd.execute(&db, &shared_view, &mut current_db, true).await;
     assert_eq!(get_resp, Frame::Bulk(bin_val));
 }
 

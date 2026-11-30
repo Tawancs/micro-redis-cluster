@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use common::{Client, Frame};
-use storage::{db::Db, server};
+use common::{Client, Frame, Ring};
+use storage::{cluster::NodeView, db::Db, server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -13,7 +13,9 @@ async fn start_server() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let db: Arc<Db> = Db::new();
-    tokio::spawn(server::run(listener, db));
+    // A one-node ring: this server owns every key.
+    let view = NodeView::single_node(addr.to_string());
+    tokio::spawn(server::run(listener, db, view));
     addr
 }
 
@@ -104,3 +106,12 @@ async fn test_replies_before_a_protocol_error_are_delivered() {
     assert_eq!(reply, b"+PONG\r\n");
 }
  
+ #[tokio::test]
+async fn test_mrc_ring_reports_the_nodes_ring() {
+    let addr = start_server().await;
+    let mut client = Client::connect(addr).await.unwrap();
+    let reply = client.command(["MRC.RING"]).await.unwrap();
+    let ring = Ring::from_frame(&reply).unwrap();
+    assert_eq!(ring.epoch(), 1);
+    assert_eq!(ring.nodes(), [addr.to_string()]);
+}

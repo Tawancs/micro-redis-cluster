@@ -4,20 +4,12 @@ use tokio::time;
 
 use common::frame::Frame;
 
+use crate::cluster::SharedView;
 use crate::db::{Db, BlockingAction};
 use crate::db::errors::{ERR_TIMEOUT_NEGATIVE, ERR_TIMEOUT_NOT_FLOAT};
 
-use crate::cmd::ping;
-use crate::cmd::get;
-use crate::cmd::set;
-use crate::cmd::select;
-use crate::cmd::exists;
-use crate::cmd::lpush;
-use crate::cmd::rpush;
-use crate::cmd::lrange;
-use crate::cmd::llen;
-use crate::cmd::blpop;
-use crate::cmd::brpop;
+use crate::cmd::redis::{ping, get, set, select, exists, lpush, rpush, lrange, llen, blpop, brpop};
+use crate::cmd::internal::{ring as mrc_ring};
 
 pub enum Command {
     Ping(ping::Ping) ,
@@ -32,6 +24,7 @@ pub enum Command {
     BlPop(blpop::BlPop),
     BrPop(brpop::BrPop),
     Unknown(String),
+    MrcRing(mrc_ring::MrcRing),
 }
 
 impl Command {
@@ -60,12 +53,14 @@ impl Command {
             "LLEN" => Ok(Command::LLen(llen::LLen::parse(&mut iter)?)),
             "BLPOP" => Ok(Command::BlPop(blpop::BlPop::parse(&mut iter)?)),
             "BRPOP" => Ok(Command::BrPop(brpop::BrPop::parse(&mut iter)?)),
+            // Internal cluster commands. The MRC. prefix keeps them apart from real Redis commands.
+            "MRC.RING" => Ok(Command::MrcRing(mrc_ring::MrcRing::parse(&mut iter)?)),
             _ => Ok(Command::Unknown(cmd_name)),
         }
     }
 
     /// Execute the command.
-    pub async fn execute(self, db: &Db, current_db: &mut usize, is_new_session: bool) -> Frame {
+    pub async fn execute(self, db: &Db, view: &SharedView, current_db: &mut usize, is_new_session: bool) -> Frame{
         match self {
             Command::Ping(cmd) => cmd.execute().await,
             Command::Get(cmd) => cmd.execute(db, *current_db).await,
@@ -78,6 +73,7 @@ impl Command {
             Command::LLen(cmd) => cmd.execute(db, *current_db).await,
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
+            Command::MrcRing(cmd) => cmd.execute(view),
             Command::Unknown(cmd_name) => Frame::Error(format!("ERR unknown command '{}'", cmd_name)),
         }
     }

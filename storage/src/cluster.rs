@@ -46,6 +46,15 @@ impl NodeView {
         Arc::new(RwLock::new(NodeView::new(self_addr)))
     }
 
+    /// A view whose ring holds only this node, so it owns every key.
+    /// Handy for tests, or for running one node on its own.
+    pub fn single_node(self_addr: impl Into<String>) -> SharedView {
+        let self_addr = self_addr.into();
+        let ring = Ring::new(1, 1, [self_addr.clone()]);
+        Arc::new(RwLock::new(NodeView { self_addr, ring }))
+    }
+
+
     pub fn self_addr(&self) -> &str {
         &self.self_addr
     }

@@ -9,7 +9,7 @@ use crate::db::{Db, BlockingAction};
 use crate::db::errors::{ERR_TIMEOUT_NEGATIVE, ERR_TIMEOUT_NOT_FLOAT};
 
 use crate::cmd::redis::{ping, get, set, select, exists, lpush, rpush, lrange, llen, blpop, brpop};
-use crate::cmd::internal::{ring as mrc_ring, setring as mrc_setring};
+use crate::cmd::internal::{keycount as mrc_keycount, ring as mrc_ring, setring as mrc_setring};
 
 pub enum Command {
     Ping(ping::Ping) ,
@@ -26,6 +26,7 @@ pub enum Command {
     Unknown(String),
     MrcRing(mrc_ring::MrcRing),
     MrcSetRing(mrc_setring::MrcSetRing),
+    MrcKeyCount(mrc_keycount::MrcKeyCount),
 }
 
 impl Command {
@@ -57,6 +58,7 @@ impl Command {
             // Internal cluster commands. The MRC. prefix keeps them apart from real Redis commands.
             "MRC.RING" => Ok(Command::MrcRing(mrc_ring::MrcRing::parse(&mut iter)?)),
             "MRC.SETRING" => Ok(Command::MrcSetRing(mrc_setring::MrcSetRing::parse(&mut iter)?)),
+            "MRC.KEYCOUNT" => Ok(Command::MrcKeyCount(mrc_keycount::MrcKeyCount::parse(&mut iter)?)),
             _ => Ok(Command::Unknown(cmd_name)),
         }
     }
@@ -77,6 +79,7 @@ impl Command {
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::MrcRing(cmd) => cmd.execute(view),
             Command::MrcSetRing(cmd) => cmd.execute(view),
+            Command::MrcKeyCount(cmd) => cmd.execute(db),
             Command::Unknown(cmd_name) => Frame::Error(format!("ERR unknown command '{}'", cmd_name)),
         }
     }

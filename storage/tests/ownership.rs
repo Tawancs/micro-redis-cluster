@@ -144,3 +144,19 @@ async fn test_setring_rejects_bad_arguments() {
     // Nothing was installed.
     assert_eq!(send(&mut client, &["GET", "foo"]).await, moved(0));
 }
+
+#[tokio::test]
+async fn test_keycount_counts_the_keys_the_node_holds() {
+    let (addr, _) = start_node(|me| Some(Ring::new(1, 128, [me]))).await;
+    let mut client = Client::connect(addr).await.unwrap();
+    assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(0));
+
+    send(&mut client, &["SET", "a", "1"]).await;
+    send(&mut client, &["SET", "b", "2"]).await;
+    send(&mut client, &["RPUSH", "list", "x", "y"]).await;
+    send(&mut client, &["SET", "a", "3"]).await; // overwrite: still one key
+    assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(3));
+
+    // It takes no arguments.
+    assert!(matches!(send(&mut client, &["MRC.KEYCOUNT", "x"]).await, Frame::Error(_)));
+}

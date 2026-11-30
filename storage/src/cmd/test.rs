@@ -417,3 +417,104 @@ async fn test_lpush_and_rpush_wrongtype_error() {
         Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string())
     );
 }
+
+// ==========================================
+// LRANGE & LLEN Command Tests
+// ==========================================
+
+/// Helper: Builds a RESP array of bulk strings, e.g. ["LRANGE", "k", "0", "-1"].
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for a in args {
+        out.extend_from_slice(format!("${}\r\n{}\r\n", a.len(), a).as_bytes());
+    }
+    out
+}
+
+/// Helper: Builds the expected array reply from a list of strings.
+fn bulk_array(items: &[&str]) -> Frame {
+    Frame::Array(items.iter().map(|s| Frame::Bulk(Bytes::copy_from_slice(s.as_bytes()))).collect())
+}
+
+#[tokio::test]
+async fn test_lrange_indices_and_clamping() {
+    let db = Db::new();
+    let mut current_db = 0;
+    execute_wire_command(&resp(&["RPUSH", "mylist", "a", "b", "c", "d", "e"]), &db, &mut current_db).await.unwrap();
+
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("0", "-1", &["a", "b", "c", "d", "e"]), // whole list
+        ("0", "0", &["a"]),
+        ("1", "3", &["b", "c", "d"]),
+        ("-2", "-1", &["d", "e"]),               // negative indices
+        ("-100", "1", &["a", "b"]),              // start clamped to 0
+        ("3", "100", &["d", "e"]),               // stop clamped to last
+        ("3", "1", &[]),                         // start > stop
+        ("5", "10", &[]),                        // start past the end
+        ("0", "-6", &[]),                        // stop before the start of the list
+    ];
+
+    for (start, stop, expected) in cases {
+        let reply = execute_wire_command(&resp(&["LRANGE", "mylist", start, stop]), &db, &mut current_db).await.unwrap();
+        assert_eq!(reply, bulk_array(expected), "LRANGE mylist {} {}", start, stop);
+    }
+}
+
+#[tokio::test]
+async fn test_lrange_and_llen_missing_key() {
+    let db = Db::new();
+    let mut current_db = 0;
+
+    let reply = execute_wire_command(&resp(&["LRANGE", "nokey", "0", "-1"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, Frame::Array(vec![]));
+
+    let reply = execute_wire_command(&resp(&["LLEN", "nokey"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, Frame::Integer(0));
+}
+
+#[tokio::test]
+async fn test_llen_counts_elements() {
+    let db = Db::new();
+    let mut current_db = 0;
+    execute_wire_command(&resp(&["LPUSH", "mylist", "a", "b"]), &db, &mut current_db).await.unwrap();
+    execute_wire_command(&resp(&["RPUSH", "mylist", "c"]), &db, &mut current_db).await.unwrap();
+
+    let reply = execute_wire_command(&resp(&["LLEN", "mylist"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, Frame::Integer(3));
+
+    // LPUSH a b puts b in front of a
+    let reply = execute_wire_command(&resp(&["LRANGE", "mylist", "0", "-1"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, bulk_array(&["b", "a", "c"]));
+}
+
+#[tokio::test]
+async fn test_lrange_and_llen_wrongtype() {
+    let db = Db::new();
+    let mut current_db = 0;
+    execute_wire_command(&resp(&["SET", "str", "hello"]), &db, &mut current_db).await.unwrap();
+    let wrongtype = Frame::Error("WRONGTYPE Operation against a key holding the wrong kind of value".to_string());
+
+    let reply = execute_wire_command(&resp(&["LRANGE", "str", "0", "-1"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, wrongtype);
+
+    let reply = execute_wire_command(&resp(&["LLEN", "str"]), &db, &mut current_db).await.unwrap();
+    assert_eq!(reply, wrongtype);
+}
+
+#[tokio::test]
+async fn test_lrange_and_llen_bad_arguments() {
+    let db = Db::new();
+    let mut current_db = 0;
+
+    let err = execute_wire_command(&resp(&["LRANGE", "k", "0"]), &db, &mut current_db).await.err();
+    assert_eq!(err, Some("ERR wrong number of arguments for 'lrange' command".to_string()));
+
+    let err = execute_wire_command(&resp(&["LRANGE", "k", "zero", "1"]), &db, &mut current_db).await.err();
+    assert_eq!(err, Some("ERR value is not an integer or out of range".to_string()));
+
+    let err = execute_wire_command(&resp(&["LLEN"]), &db, &mut current_db).await.err();
+    assert_eq!(err, Some("ERR wrong number of arguments for 'llen' command".to_string()));
+
+    let err = execute_wire_command(&resp(&["LLEN", "a", "b"]), &db, &mut current_db).await.err();
+    assert_eq!(err, Some("ERR wrong number of arguments for 'llen' command".to_string()));
+}

@@ -205,3 +205,65 @@ async fn test_import_rejects_bad_arguments() {
     }
     assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(0));
 }
+
+#[tokio::test]
+async fn test_migrate_copies_frozen_keys_to_their_new_owner() {
+    let (a, b) = (Node::start().await, Node::start().await);
+    let (mut ca, mut cb) = (a.client().await, b.client().await);
+    let new = Ring::new(2, 128, [a.addr.as_str(), b.addr.as_str()]);
+    send_ring(&mut ca, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+
+    let staying = &keys_owned_by(&new, &a.addr, 1)[0];
+    let moving = keys_owned_by(&new, &b.addr, 2);
+    send(&mut ca, &["SET", staying, "s"]).await;
+    send(&mut ca, &["SET", &moving[0], "m"]).await;
+    send(&mut ca, &["RPUSH", &moving[1], "x", "y", "z"]).await;
+
+    assert_eq!(send_ring(&mut ca, "MRC.FREEZE", &new).await, Frame::Integer(2));
+    assert_eq!(send(&mut ca, &["MRC.MIGRATE"]).await, Frame::ok());
+
+    // B got exactly the moving keys, nothing else.
+    assert_eq!(send(&mut cb, &["MRC.KEYCOUNT"]).await, Frame::Integer(2));
+    // A still has its copies until it is flipped (Step 6.4 deletes them).
+    assert_eq!(send(&mut ca, &["GET", &moving[0]]).await, Frame::bulk("m"));
+
+    send_ring(&mut cb, "MRC.SETRING", &new).await;
+    assert_eq!(send(&mut cb, &["GET", &moving[0]]).await, Frame::bulk("m"));
+    assert_eq!(
+        send(&mut cb, &["LRANGE", &moving[1], "0", "-1"]).await,
+        Frame::Array(vec![Frame::bulk("x"), Frame::bulk("y"), Frame::bulk("z")])
+    );
+}
+
+#[tokio::test]
+async fn test_migrate_needs_a_freeze_first() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+    assert!(is_err_starting(&send(&mut client, &["MRC.MIGRATE"]).await, "ERR not frozen"));
+    assert!(is_err_starting(&send(&mut client, &["MRC.MIGRATE", "x"]).await, "ERR"));
+}
+
+#[tokio::test]
+async fn test_migrate_reports_an_unreachable_destination() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    let new = Ring::new(2, 128, [a.addr.as_str(), OTHER]);
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+    send(&mut client, &["SET", &keys_owned_by(&new, OTHER, 1)[0], "v"]).await;
+
+    send_ring(&mut client, "MRC.FREEZE", &new).await;
+    // Nothing listens on OTHER, so the coordinator must hear about it.
+    let reply = send(&mut client, &["MRC.MIGRATE"]).await;
+    assert!(is_err_starting(&reply, &format!("ERR migrate to {OTHER} failed")), "{reply:?}");
+}
+
+#[tokio::test]
+async fn test_migrate_with_nothing_to_move_is_ok() {
+    let (a, b) = (Node::start().await, Node::start().await);
+    let mut client = a.client().await;
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+    let new = Ring::new(2, 128, [a.addr.as_str(), b.addr.as_str()]);
+    assert_eq!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(0));
+    assert_eq!(send(&mut client, &["MRC.MIGRATE"]).await, Frame::ok());
+}

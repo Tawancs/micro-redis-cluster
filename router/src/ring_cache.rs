@@ -107,4 +107,14 @@ impl RingCache {
             }
         }
     }
+
+    /// Asks the coordinator for its ring even though no node told us about a
+    /// newer epoch: a node on our ring (epoch `seen`) can't be reached, which
+    /// usually means it was removed while we weren't looking. If another
+    /// connection already fetched a ring newer than `seen` meanwhile, that one
+    /// is used and the coordinator isn't asked again.
+    pub async fn refetch(&self, seen: u64) -> Arc<Ring> {
+        // "Make sure we have something newer than `seen`" is exactly refresh.
+        self.refresh(seen + 1).await
+    }
 }

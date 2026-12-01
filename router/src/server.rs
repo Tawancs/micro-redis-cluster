@@ -1,5 +1,6 @@
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{ClientConnection, Frame};
 use tokio::net::{TcpListener, TcpStream};
@@ -8,8 +9,9 @@ use crate::ring_cache::RingCache;
 use crate::session::Session;
 
 /// Accepts client connections forever, one task per connection. Every
-/// connection routes with the same shared `ring`.
-pub async fn run(listener: TcpListener, ring: Arc<RingCache>) {
+/// connection routes with the same shared `ring`, and may retry one command
+/// for up to `retry_budget`.
+pub async fn run(listener: TcpListener, ring: Arc<RingCache>, retry_budget: Duration) {
     loop {
         let (socket, _) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -20,15 +22,15 @@ pub async fn run(listener: TcpListener, ring: Arc<RingCache>) {
             }
         };
         let ring = Arc::clone(&ring);
-        tokio::spawn(handle_client(socket, ring));
+        tokio::spawn(handle_client(socket, ring, retry_budget));
     }
 }
 
 /// Serves one client until it disconnects.
-async fn handle_client(socket: TcpStream, ring: Arc<RingCache>) {
+async fn handle_client(socket: TcpStream, ring: Arc<RingCache>, retry_budget: Duration) {
     let _ = socket.set_nodelay(true);
     let mut connection = ClientConnection::new(socket);
-    let mut session = Session::new(ring);
+    let mut session = Session::new(ring, retry_budget);
 
     loop {
         let request = match connection.read_request().await {

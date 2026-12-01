@@ -6,6 +6,7 @@ use std::sync::Arc;
 use common::{Client, Frame, Ring};
 use router::ring_cache::RingCache;
 use router::server;
+use router::session::DEFAULT_RETRY_BUDGET;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -14,7 +15,7 @@ async fn start_router() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ring = Arc::new(RingCache::new("127.0.0.1:1", Ring::new(1, 16, ["127.0.0.1:1"])));
-    tokio::spawn(server::run(listener, ring));
+    tokio::spawn(server::run(listener, ring, DEFAULT_RETRY_BUDGET));
     addr
 }
 

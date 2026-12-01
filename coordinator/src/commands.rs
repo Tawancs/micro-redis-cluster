@@ -5,7 +5,9 @@
 //!   `MRC.SETRING` takes, so [`common::Ring::from_frame`] reads it back.
 //! - `STATUS`: a human-readable report (epoch, each node's key count, the
 //!   running change), printed as-is by `cluster-ctl status`.
-//! - `ADDNODE <addr>`, `REMOVENODE <addr>`: not done yet (Step 7).
+//! - `ADDNODE <addr>`, `REMOVENODE <addr>`: change the membership, moving the
+//!   keys that change owner (the migration protocol in the README). `+OK`
+//!   only once the change has fully finished.
 //! - `SETRING <epoch> <vnodes> <node>...`: replace the ring by hand and push
 //!   it to the nodes, without moving keys. For tests only.
 
@@ -33,10 +35,7 @@ pub async fn execute(coordinator: &Coordinator, request: Frame) -> Frame {
         "SETRING" => set_ring(coordinator, rest).await,
         "STATUS" if rest.is_empty() => status(coordinator).await,
         "STATUS" => wrong_args("status"),
-        // Membership changes need key migration, which comes in Step 7.
-        "ADDNODE" | "REMOVENODE" if rest.len() == 1 => {
-            Frame::Error(format!("ERR {name} is not implemented yet"))
-        }
+        "ADDNODE" | "REMOVENODE" if rest.len() == 1 => membership(coordinator, &name, &rest[0]).await,
         "ADDNODE" | "REMOVENODE" => wrong_args(&name.to_lowercase()),
         _ => Frame::Error(format!("ERR unknown command '{name}'")),
     }
@@ -70,6 +69,24 @@ async fn status(coordinator: &Coordinator) -> Frame {
         None => out.push_str("change: none\n"),
     }
     Frame::Bulk(out.into())
+}
+
+/// `ADDNODE <addr>` or `REMOVENODE <addr>`. The reply only comes once the
+/// change has finished or was aborted, which can take a while: `cluster-ctl`
+/// waits for it without a timeout.
+async fn membership(coordinator: &Coordinator, name: &str, addr: &Bytes) -> Frame {
+    let Ok(addr) = std::str::from_utf8(addr) else {
+        return Frame::error("ERR node address is not valid UTF-8");
+    };
+    let result = if name == "ADDNODE" {
+        coordinator.add_node(addr).await
+    } else {
+        coordinator.remove_node(addr).await
+    };
+    match result {
+        Ok(()) => Frame::ok(),
+        Err(e) => Frame::Error(e),
+    }
 }
 
 async fn set_ring(coordinator: &Coordinator, args: &[Bytes]) -> Frame {
@@ -139,11 +156,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_membership_changes_are_not_done_yet() {
-        let c = Coordinator::new(Ring::default());
-        assert_eq!(run(&c, &["ADDNODE", "127.0.0.1:7004"]).await, Frame::error("ERR ADDNODE is not implemented yet"));
-        assert_eq!(run(&c, &["removenode", "x"]).await, Frame::error("ERR REMOVENODE is not implemented yet"));
+    async fn test_membership_changes_that_make_no_sense_are_refused() {
+        // All refused before any node is contacted, so no nodes are needed.
+        let c = Coordinator::new(Ring::new(1, 16, ["127.0.0.1:7001"]));
+        assert_eq!(run(&c, &["ADDNODE", "127.0.0.1:7001"]).await, Frame::error("ERR 127.0.0.1:7001 is already a member"));
+        assert_eq!(run(&c, &["removenode", "127.0.0.1:7009"]).await, Frame::error("ERR 127.0.0.1:7009 is not a member"));
+        assert_eq!(
+            run(&c, &["REMOVENODE", "127.0.0.1:7001"]).await,
+            Frame::error("ERR cannot remove 127.0.0.1:7001: it is the last node")
+        );
         assert_eq!(run(&c, &["ADDNODE"]).await, Frame::error("ERR wrong number of arguments for 'addnode' command"));
+        assert_eq!(c.ring().epoch(), 1);
     }
 
     #[tokio::test]

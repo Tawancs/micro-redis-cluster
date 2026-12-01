@@ -31,9 +31,8 @@ impl NodeClients {
     /// from the node is `Ok(Frame::Error(..))`.
     ///
     /// On `Err` the connection is dropped, so the next command to that node
-    /// opens a fresh one. We don't retry here: if the node failed after
-    /// receiving the command, we can't tell whether it ran (an LPUSH sent twice
-    /// would push twice).
+    /// opens a fresh one. We don't retry here: whether that is safe depends on
+    /// why the node went away, which only the session's routing logic knows.
     pub async fn send(&mut self, addr: &str, args: &[Bytes]) -> io::Result<Frame> {
         if !self.clients.contains_key(addr) {
             let client = match timeout(CONNECT_TIMEOUT, Client::connect(addr)).await {

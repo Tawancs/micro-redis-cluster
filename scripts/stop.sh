@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stops every storage node and router started by cluster.sh or start-node.sh,
-# using the PID files in logs/. Safe to run when nothing is running.
+# Stops every storage node, router and coordinator started by cluster.sh or
+# start-node.sh, using the PID files in logs/. Safe to run when nothing is running.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +20,7 @@ for pid_file in "${pid_files[@]}"; do
     # Skip a PID that is gone, or that now belongs to some other program.
     command=$(ps -p "$pid" -o comm= 2>/dev/null || true)
     case "$command" in
-        *storage*|*router*) ;;
+        *storage*|*router*|*coordinator*) ;;
         *)
             echo "  $name: not running"
             rm -f "$pid_file"

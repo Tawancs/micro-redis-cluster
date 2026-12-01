@@ -1,10 +1,9 @@
 use std::io;
 use std::sync::Arc;
 
-use common::{Frame, Ring};
+use common::{ClientConnection, Frame, Ring};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::connection::ClientConnection;
 use crate::session::Session;
 
 /// Accepts client connections forever, one task per connection.

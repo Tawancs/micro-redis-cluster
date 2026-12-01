@@ -1,13 +1,15 @@
-//! The router's side of one client connection: reads requests, buffers replies.
+//! The server side of one client connection: reads requests, buffers replies.
+//! Used by every process that accepts RESP clients (router, coordinator).
 
 use std::io::{self, Cursor};
 
 use bytes::{Buf, BytesMut};
-use common::frame::{Frame, ParseError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::net::TcpStream;
 
-/// A client talking RESP to the router.
+use crate::frame::{Frame, ParseError};
+
+/// A client talking RESP to this server.
 ///
 /// Same idea as the storage node's connection: replies are buffered and sent
 /// right before we have to wait for the client again. A client that pipelines

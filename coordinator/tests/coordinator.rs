@@ -166,3 +166,44 @@ async fn test_status_reports_a_node_that_is_down() {
     assert!(text.contains(&format!("  {a} keys=0\n")), "{text}");
     assert!(text.contains(&format!("  {dead} unreachable (")), "{text}");
 }
+
+/// Helper: runs the real `cluster-ctl` binary and returns (exit ok, stdout, stderr).
+async fn cluster_ctl(args: &[&str]) -> (bool, String, String) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_cluster-ctl")).args(&args).output().unwrap()
+    })
+    .await
+    .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn test_cluster_ctl_status_prints_the_report() {
+    let a = start_node().await;
+    let coordinator = start_coordinator(Ring::new(1, 32, [a.clone()])).await;
+
+    let (ok, out, _) = cluster_ctl(&["--coordinator", &coordinator, "status"]).await;
+    assert!(ok);
+    assert_eq!(out, status(&coordinator).await);
+}
+
+#[tokio::test]
+async fn test_cluster_ctl_fails_unless_the_change_finished() {
+    let a = start_node().await;
+    let coordinator = start_coordinator(Ring::new(1, 32, [a.clone()])).await;
+
+    // Not implemented yet, so it must not report success.
+    let (ok, _, err) = cluster_ctl(&["--coordinator", &coordinator, "add-node", "127.0.0.1:1"]).await;
+    assert!(!ok);
+    assert_eq!(err, "cluster-ctl: ERR ADDNODE is not implemented yet\n");
+
+    let dead = dead_addr().await;
+    let (ok, _, err) = cluster_ctl(&["--coordinator", &dead, "status"]).await;
+    assert!(!ok);
+    assert!(err.contains("cannot reach the coordinator"), "{err}");
+}

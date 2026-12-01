@@ -1,3 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["storage", "router", "coordinator", "common", "experiments"]
+# mrc-check is the course's checker, a separate package with its own
+# dependencies. Excluded so it builds on its own (scripts/check.sh does this):
+#   cargo build --release --manifest-path mrc-check/Cargo.toml --target-dir target
+exclude = ["mrc-check"]

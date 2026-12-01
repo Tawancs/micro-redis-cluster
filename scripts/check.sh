@@ -19,7 +19,8 @@
 # one with `mrc-check check logs/checks/run-3.jsonl`. Exits 0 only if every run
 # passed.
 #
-# Uses `mrc-check` from PATH, or set MRC_CHECK=/path/to/mrc-check. NODE_PORTS,
+# Uses MRC_CHECK=/path/to/mrc-check if set, else `mrc-check` from PATH, else
+# builds ./mrc-check into target/release/mrc-check. NODE_PORTS,
 # ROUTER_PORTS and COORDINATOR_PORT are passed on to cluster.sh.
 set -euo pipefail
 
@@ -41,9 +42,18 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-MRC_CHECK="${MRC_CHECK:-$(command -v mrc-check || true)}"
+# Use MRC_CHECK if set, else mrc-check from PATH, else build ./mrc-check
+# into target/release (a no-op when it's up to date).
+if [ -z "${MRC_CHECK:-}" ]; then
+    MRC_CHECK="$(command -v mrc-check || true)"
+fi
+if [ -z "$MRC_CHECK" ] && [ -f "$ROOT/mrc-check/Cargo.toml" ]; then
+    echo "Building mrc-check..."
+    (cd "$ROOT" && cargo build --release --quiet --manifest-path mrc-check/Cargo.toml --target-dir target)
+    MRC_CHECK="$ROOT/target/release/mrc-check"
+fi
 if [ -z "$MRC_CHECK" ] || [ ! -x "$MRC_CHECK" ]; then
-    echo "check.sh: mrc-check not found; put it on PATH or set MRC_CHECK=/path/to/mrc-check" >&2
+    echo "check.sh: mrc-check not found; put it on PATH, set MRC_CHECK=/path/to/mrc-check, or put its source in ./mrc-check" >&2
     exit 1
 fi
 

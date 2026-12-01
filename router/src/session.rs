@@ -7,15 +7,16 @@ use bytes::Bytes;
 use common::{Frame, Ring};
 
 use crate::nodes::NodeClients;
+use crate::ring_cache::RingCache;
 
 /// Per-client state. One per client connection.
 pub struct Session {
-    ring: Arc<Ring>,
+    ring: Arc<RingCache>,
     nodes: NodeClients,
 }
 
 impl Session {
-    pub fn new(ring: Arc<Ring>) -> Self {
+    pub fn new(ring: Arc<RingCache>) -> Self {
         Session { ring, nodes: NodeClients::new() }
     }
 
@@ -51,10 +52,11 @@ impl Session {
     /// returns that node's reply unchanged. The node does the full argument
     /// checking, so the router's errors and Redis's errors can't drift apart.
     async fn forward(&mut self, key: &[u8], args: &[Bytes]) -> Frame {
-        let Some(owner) = self.ring.owner(key) else {
+        let ring = self.ring.current();
+        let Some(owner) = ring.owner(key) else {
             return no_nodes();
         };
-        ask(&mut self.nodes, &self.ring, owner, args).await
+        ask(&mut self.nodes, &ring, owner, args).await
     }
 
     /// `EXISTS k1 k2 ...`: the keys can live on different nodes, and each node
@@ -65,10 +67,11 @@ impl Session {
     /// If any node answers with an error (MOVED, or it's down), the whole
     /// command fails: a count missing one node's keys would be wrong.
     async fn exists(&mut self, keys: &[Bytes]) -> Frame {
+        let ring = self.ring.current();
         // BTreeMap so nodes are always asked in the same order.
         let mut by_owner: BTreeMap<&str, Vec<Bytes>> = BTreeMap::new();
         for key in keys {
-            let Some(owner) = self.ring.owner(key) else {
+            let Some(owner) = ring.owner(key) else {
                 return no_nodes();
             };
             by_owner.entry(owner).or_insert_with(|| vec![Bytes::from_static(b"EXISTS")]).push(key.clone());
@@ -76,7 +79,7 @@ impl Session {
 
         let mut total = 0;
         for (owner, args) in by_owner {
-            match ask(&mut self.nodes, &self.ring, owner, &args).await {
+            match ask(&mut self.nodes, &ring, owner, &args).await {
                 Frame::Integer(n) => total += n,
                 Frame::Error(e) => return Frame::Error(e),
                 other => return Frame::Error(format!("ERR unexpected EXISTS reply from {owner}: {other:?}")),
@@ -166,7 +169,7 @@ mod tests {
     use super::*;
 
     fn session() -> Session {
-        Session::new(Arc::new(Ring::new(1, 16, ["127.0.0.1:7001"])))
+        Session::new(Arc::new(RingCache::new("127.0.0.1:7000", Ring::new(1, 16, ["127.0.0.1:7001"]))))
     }
 
     async fn run(args: &[&str]) -> Frame {

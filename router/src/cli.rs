@@ -1,12 +1,6 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use common::Ring;
-use common::ring::MAX_VNODES;
-
-/// Epoch of the ring built from `--node` flags. `scripts/cluster.sh` sends the
-/// nodes `MRC.SETRING 1 <vnodes> <node>...`, so router and nodes agree on it.
-pub const STATIC_EPOCH: u64 = 1;
 
 /// Micro-Redis router: forwards each command to the storage node that owns its key.
 #[derive(Parser, Debug)]
@@ -20,25 +14,13 @@ pub struct Args {
     #[arg(short, long, default_value_t = 6379)]
     pub port: u16,
 
-    /// A storage node, as host:port. Repeat once per node. Every node must be
-    /// given the same ring (same nodes, same --vnodes) with MRC.SETRING.
-    #[arg(long = "node", value_name = "HOST:PORT", required = true)]
-    pub nodes: Vec<String>,
-
-    /// Virtual nodes per storage node. Must match what the nodes were given.
-    #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u32).range(1..=MAX_VNODES as i64))]
-    pub vnodes: u32,
+    /// The coordinator to get the ring from, as host:port.
+    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:7000")]
+    pub coordinator: String,
 
     /// Write this process's PID here at startup (for `mrc-check --router-pid`).
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
-}
-
-impl Args {
-    /// The static ring this router.
-    pub fn ring(&self) -> Ring {
-        Ring::new(STATIC_EPOCH, self.vnodes, self.nodes.iter().cloned())
-    }
 }
 
 #[cfg(test)]
@@ -50,40 +32,24 @@ mod tests {
     }
 
     #[test]
-    fn test_builds_ring_from_repeated_node_flags() {
-        let args = parse(&["--node", "127.0.0.1:7002", "--node", "127.0.0.1:7001", "--vnodes", "64"]).unwrap();
-        let ring = args.ring();
-        assert_eq!(ring.epoch(), STATIC_EPOCH);
-        assert_eq!(ring.vnodes(), 64);
-        assert_eq!(ring.nodes(), ["127.0.0.1:7001", "127.0.0.1:7002"]);
-    }
-
-    #[test]
     fn test_defaults() {
-        let args = parse(&["--node", "127.0.0.1:7001"]).unwrap();
+        let args = parse(&[]).unwrap();
         assert_eq!(args.host, "127.0.0.1");
         assert_eq!(args.port, 6379);
-        assert_eq!(args.vnodes, 128);
+        assert_eq!(args.coordinator, "127.0.0.1:7000");
         assert!(args.pid_file.is_none());
     }
 
     #[test]
-    fn test_same_flags_give_same_ring_as_nodes() {
-        // The nodes get the ring as MRC.SETRING arguments. Decoding those must
-        // give exactly the ring the router built, or they'd disagree on owners.
-        let args = parse(&["--node", "127.0.0.1:7001", "--node", "127.0.0.1:7002"]).unwrap();
-        let ring = args.ring();
-        assert_eq!(Ring::from_frame(&ring.to_frame()).unwrap(), ring);
+    fn test_coordinator_flag() {
+        let args = parse(&["--coordinator", "10.0.0.5:7000", "--port", "6380"]).unwrap();
+        assert_eq!(args.coordinator, "10.0.0.5:7000");
+        assert_eq!(args.port, 6380);
     }
 
     #[test]
-    fn test_needs_at_least_one_node() {
-        assert!(parse(&[]).is_err());
-    }
-
-    #[test]
-    fn test_rejects_zero_vnodes() {
-        // A ring with 0 vnodes owns nothing, so every command would fail.
-        assert!(parse(&["--node", "127.0.0.1:7001", "--vnodes", "0"]).is_err());
+    fn test_node_flags_are_gone() {
+        // The ring now comes from the coordinator only.
+        assert!(parse(&["--node", "127.0.0.1:7001"]).is_err());
     }
 }

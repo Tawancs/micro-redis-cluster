@@ -1,0 +1,8 @@
+# ADDNODE 127.0.0.1:7101, 27964 of 100000 keys moved, change from 5001.2 ms to 5236.6 ms
+phase,keys,ops,p50_ms,p99_ms,max_ms,errors
+before,moved,5516,0.357,0.846,1.639,0
+before,unmoved,14488,0.356,0.838,1.611,0
+during,moved,40,2.735,268.799,268.799,0
+during,unmoved,87,0.206,5.171,5.171,0
+after,moved,5534,0.261,1.028,4.055,0
+after,unmoved,14259,0.262,0.908,4.243,0

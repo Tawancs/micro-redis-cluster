@@ -1,0 +1,55 @@
+use std::io;
+use std::sync::Arc;
+
+use common::{Frame, Ring};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::connection::ClientConnection;
+use crate::session::Session;
+
+/// Accepts client connections forever, one task per connection.
+///
+/// when the router learns a newer one from the coordinator.
+pub async fn run(listener: TcpListener, ring: Arc<Ring>) {
+    loop {
+        let (socket, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // e.g. too many open files: keep serving the clients we have.
+                eprintln!("accept failed: {e}");
+                continue;
+            }
+        };
+        let ring = Arc::clone(&ring);
+        tokio::spawn(handle_client(socket, ring));
+    }
+}
+
+/// Serves one client until it disconnects.
+async fn handle_client(socket: TcpStream, ring: Arc<Ring>) {
+    let _ = socket.set_nodelay(true);
+    let mut connection = ClientConnection::new(socket);
+    let mut session = Session::new(ring);
+
+    loop {
+        let request = match connection.read_request().await {
+            // An empty inline line is ignored, as in Redis.
+            Ok(Some(Frame::Array(args))) if args.is_empty() => continue,
+            Ok(Some(request)) => request,
+            Ok(None) => return, // client hung up
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                // Bad RESP: we can't tell where the next request starts, so say
+                // why and hang up (Redis does the same).
+                let _ = connection.write_frame(&Frame::Error(format!("ERR Protocol error: {e}"))).await;
+                let _ = connection.flush().await;
+                return;
+            }
+            Err(_) => return, // connection broke
+        };
+
+        let reply = session.execute(request).await;
+        if connection.write_frame(&reply).await.is_err() {
+            return;
+        }
+    }
+}

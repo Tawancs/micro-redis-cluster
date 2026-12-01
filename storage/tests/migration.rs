@@ -148,3 +148,60 @@ async fn test_freeze_refuses_stale_rings_and_a_second_change() {
     }
     assert!(is_err_starting(&send(&mut client, &["MRC.UNFREEZE", "x"]).await, "ERR"));
 }
+
+#[tokio::test]
+async fn test_import_overwrites_without_the_ownership_check() {
+    // A fresh node owns nothing, like a node just started for add-node.
+    let n = Node::start().await;
+    let mut client = n.client().await;
+
+    assert_eq!(send(&mut client, &["MRC.IMPORT", "2", "s", "string", "v1"]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["MRC.IMPORT", "2", "l", "list", "a", "b", "c"]).await, Frame::ok());
+    // Sending the same key again overwrites it (a retry, or MIGRATE twice).
+    assert_eq!(send(&mut client, &["MRC.IMPORT", "2", "s", "string", "v2"]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(2));
+
+    // It still refuses clients: it doesn't own anything until the flip.
+    assert_eq!(send(&mut client, &["GET", "s"]).await, Frame::Error("MOVED 0".into()));
+
+    // After the flip, the imported values are there, lists in order.
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(2, 128, [n.addr.as_str()])).await;
+    assert_eq!(send(&mut client, &["GET", "s"]).await, Frame::bulk("v2"));
+    assert_eq!(
+        send(&mut client, &["LRANGE", "l", "0", "-1"]).await,
+        Frame::Array(vec![Frame::bulk("a"), Frame::bulk("b"), Frame::bulk("c")])
+    );
+}
+
+#[tokio::test]
+async fn test_import_is_refused_once_the_node_has_flipped() {
+    let n = Node::start().await;
+    let mut client = n.client().await;
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(2, 128, [n.addr.as_str()])).await;
+    send(&mut client, &["SET", "k", "new"]).await;
+
+    // A late import for epoch 2 must not clobber a write accepted at epoch 2.
+    for epoch in ["1", "2"] {
+        let reply = send(&mut client, &["MRC.IMPORT", epoch, "k", "string", "old"]).await;
+        assert!(is_err_starting(&reply, "ERR stale import"), "{reply:?}");
+    }
+    assert_eq!(send(&mut client, &["GET", "k"]).await, Frame::bulk("new"));
+}
+
+#[tokio::test]
+async fn test_import_rejects_bad_arguments() {
+    let n = Node::start().await;
+    let mut client = n.client().await;
+    for args in [
+        &["MRC.IMPORT"][..],
+        &["MRC.IMPORT", "2", "k"],
+        &["MRC.IMPORT", "x", "k", "string", "v"],
+        &["MRC.IMPORT", "2", "k", "string"],
+        &["MRC.IMPORT", "2", "k", "string", "a", "b"],
+        &["MRC.IMPORT", "2", "k", "list"],
+        &["MRC.IMPORT", "2", "k", "hash", "f", "v"],
+    ] {
+        assert!(is_err_starting(&send(&mut client, args).await, "ERR"), "{args:?}");
+    }
+    assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(0));
+}

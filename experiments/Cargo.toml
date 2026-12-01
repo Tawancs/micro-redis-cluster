@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 common = { path = "../common" }
 clap = { version = "4.4", features = ["derive"] }
+tokio = { version = "1.0", features = ["full"] }
+hdrhistogram = "7"

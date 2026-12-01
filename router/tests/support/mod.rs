@@ -1,5 +1,6 @@
-//! Helpers shared by the router's integration tests: real storage nodes and
-//! routers on random ports, wired up the same way `scripts/cluster.sh` does it.
+//! Helpers shared by the router's integration tests: real storage nodes, a
+//! coordinator and routers on random ports, wired up the same way
+//! `scripts/cluster.sh` does it.
 
 // Each test file uses a different subset of these.
 #![allow(dead_code)]
@@ -8,8 +9,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use common::{Client, Frame, Ring};
+use coordinator::{nodes, state::Coordinator};
+use router::ring_cache::RingCache;
 use storage::{cluster::NodeView, db::Db};
 use tokio::net::TcpListener;
+
+/// A whole cluster in one test.
+pub struct TestCluster {
+    pub nodes: Vec<String>,
+    /// The ring the coordinator started with (epoch 1).
+    pub ring: Ring,
+    pub coordinator: String,
+    pub router: String,
+}
 
 /// Helper: starts a fresh storage node (empty ring) and returns its address.
 pub async fn start_node() -> String {
@@ -19,7 +31,7 @@ pub async fn start_node() -> String {
     addr
 }
 
-/// Helper: gives a node a ring with MRC.SETRING, as cluster.sh does.
+/// Helper: gives a node a ring with MRC.SETRING, bypassing the coordinator.
 pub async fn set_ring(node: &str, ring: &Ring) {
     let mut client = Client::connect(node).await.unwrap();
     let mut args = vec![Bytes::from("MRC.SETRING")];
@@ -27,12 +39,39 @@ pub async fn set_ring(node: &str, ring: &Ring) {
     assert_eq!(client.command(args).await.unwrap(), Frame::ok());
 }
 
-/// Helper: starts a router using `ring` and returns its address.
-pub async fn start_router(ring: Ring) -> String {
+/// Helper: starts a coordinator with `ring` the way its `main` does (push to
+/// the nodes, then listen) and returns its address.
+pub async fn start_coordinator(ring: Ring) -> String {
+    nodes::push_initial(&ring).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(coordinator::server::run(listener, Arc::new(Coordinator::new(ring))));
+    addr
+}
+
+/// Helper: starts a router that gets its ring from `coordinator`, as `main`
+/// does, and returns its address.
+pub async fn start_router(coordinator: &str) -> String {
+    let ring = RingCache::connect(coordinator).await.unwrap();
+    serve_router(ring).await
+}
+
+/// Helper: starts a router that routes with `ring` and whose coordinator
+/// isn't running, so it can never learn a different ring.
+pub async fn start_router_with_ring(ring: Ring) -> String {
+    serve_router(RingCache::new(dead_addr().await, ring)).await
+}
+
+async fn serve_router(ring: RingCache) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     tokio::spawn(router::server::run(listener, Arc::new(ring)));
     addr
+}
+
+/// Helper: an address with nothing listening on it.
+pub async fn dead_addr() -> String {
+    TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string()
 }
 
 /// Helper: a command as owned bytes, so keys built at runtime can be used.
@@ -45,18 +84,16 @@ pub fn key_owned_by(ring: &Ring, node: &str) -> String {
     (0..).map(|i| format!("key{i}")).find(|k| ring.is_owner(k.as_bytes(), node)).unwrap()
 }
 
-/// Helper: `n` nodes sharing one ring, and a router using the same ring.
-pub async fn cluster(n: usize) -> (Vec<String>, Ring, String) {
+/// Helper: `n` nodes, a coordinator giving them ring epoch 1, and a router.
+pub async fn cluster(n: usize) -> TestCluster {
     let mut nodes = Vec::new();
     for _ in 0..n {
         nodes.push(start_node().await);
     }
     let ring = Ring::new(1, 64, nodes.clone());
-    for node in &nodes {
-        set_ring(node, &ring).await;
-    }
-    let router = start_router(ring.clone()).await;
-    (nodes, ring, router)
+    let coordinator = start_coordinator(ring.clone()).await;
+    let router = start_router(&coordinator).await;
+    TestCluster { nodes, ring, coordinator, router }
 }
 
 /// Helper: the number a node reports for MRC.KEYCOUNT.

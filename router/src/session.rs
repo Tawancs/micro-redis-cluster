@@ -2,20 +2,57 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use common::{Frame, Ring};
+use tokio::time::sleep;
 
 use crate::nodes::NodeClients;
+use crate::ring_cache::RingCache;
+
+/// How many times one command is retried after `-MOVED` before the router
+/// gives up and passes the `-MOVED` to the client.
+const MAX_RETRIES: u32 = 8;
+
+/// Wait before retrying when a newer ring didn't help yet. Doubles each time,
+/// up to [`MAX_BACKOFF`]: 8 retries wait about 0.7s in total, far below the
+/// checker's 30s request timeout.
+const FIRST_BACKOFF: Duration = Duration::from_millis(5);
+const MAX_BACKOFF: Duration = Duration::from_millis(200);
+
+/// A command that goes to storage nodes, and so can meet a node whose ring
+/// differs from ours.
+#[derive(Clone, Copy)]
+enum Routed<'a> {
+    /// The whole command goes to the owner of `key`.
+    Single { key: &'a [u8], args: &'a [Bytes] },
+    /// `EXISTS`, split over the owners of its keys.
+    Exists { keys: &'a [Bytes] },
+}
+
+impl Routed<'_> {
+    /// `GET "k"` style summary for the log: name and first key.
+    fn describe(&self) -> String {
+        match self {
+            Routed::Single { key, args } => format!(
+                "{} {:?}",
+                String::from_utf8_lossy(&args[0]),
+                String::from_utf8_lossy(key)
+            ),
+            Routed::Exists { keys } => format!("EXISTS with {} keys", keys.len()),
+        }
+    }
+}
 
 /// Per-client state. One per client connection.
 pub struct Session {
-    ring: Arc<Ring>,
+    ring: Arc<RingCache>,
     nodes: NodeClients,
 }
 
 impl Session {
-    pub fn new(ring: Arc<Ring>) -> Self {
+    pub fn new(ring: Arc<RingCache>) -> Self {
         Session { ring, nodes: NodeClients::new() }
     }
 
@@ -35,11 +72,11 @@ impl Session {
             "SELECT" => select(rest),
             // Single-key commands: the key is always the first argument.
             "GET" | "SET" | "LPUSH" | "RPUSH" | "LRANGE" | "LLEN" => match rest.first() {
-                Some(key) => self.forward(key, &args).await,
+                Some(key) => self.route(Routed::Single { key, args: &args }).await,
                 None => wrong_args(&name.to_lowercase()),
             },
             "EXISTS" if rest.is_empty() => wrong_args("exists"),
-            "EXISTS" => self.exists(rest).await,
+            "EXISTS" => self.route(Routed::Exists { keys: rest }).await,
             // Nodes don't check ownership for these, and a client blocked on one
             // node can't be woken by a push that went to another. Refuse them.
             "BLPOP" | "BRPOP" => Frame::Error(format!("ERR {name} is not supported by the cluster")),
@@ -47,14 +84,52 @@ impl Session {
         }
     }
 
+    /// Runs `cmd` with our current ring. If a node answers `-MOVED <epoch>`,
+    /// our ring is out of date (or the node's is): refresh it from the
+    /// coordinator and run the command again.
+    ///
+    /// Retrying is safe even for writes: a node checks ownership before it
+    /// runs anything, so `-MOVED` means the command did nothing.
+    async fn route(&mut self, cmd: Routed<'_>) -> Frame {
+        let mut retries = 0;
+        let mut backoff = FIRST_BACKOFF;
+        loop {
+            let ring = self.ring.current();
+            let reply = match cmd {
+                Routed::Single { key, args } => self.forward(&ring, key, args).await,
+                Routed::Exists { keys } => self.exists(&ring, keys).await,
+            };
+            let Some(node_epoch) = moved_epoch(&reply) else {
+                return reply;
+            };
+            if retries == MAX_RETRIES {
+                eprintln!(
+                    "giving up on {} after {retries} retries: still -MOVED {node_epoch} with ring epoch {}",
+                    cmd.describe(),
+                    ring.epoch()
+                );
+                return reply;
+            }
+            retries += 1;
+
+            let newer = self.ring.refresh(node_epoch).await;
+            if newer.epoch() == ring.epoch() {
+                // Nothing new to try yet: a node or the coordinator is still
+                // catching up. Give them a moment.
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+
     /// Sends the whole command, unchanged, to the node that owns `key`, and
     /// returns that node's reply unchanged. The node does the full argument
     /// checking, so the router's errors and Redis's errors can't drift apart.
-    async fn forward(&mut self, key: &[u8], args: &[Bytes]) -> Frame {
-        let Some(owner) = self.ring.owner(key) else {
+    async fn forward(&mut self, ring: &Ring, key: &[u8], args: &[Bytes]) -> Frame {
+        let Some(owner) = ring.owner(key) else {
             return no_nodes();
         };
-        ask(&mut self.nodes, &self.ring, owner, args).await
+        ask(&mut self.nodes, owner, args).await
     }
 
     /// `EXISTS k1 k2 ...`: the keys can live on different nodes, and each node
@@ -63,12 +138,14 @@ impl Session {
     /// counts. A key given twice is sent twice and counted twice, as in Redis.
     ///
     /// If any node answers with an error (MOVED, or it's down), the whole
-    /// command fails: a count missing one node's keys would be wrong.
-    async fn exists(&mut self, keys: &[Bytes]) -> Frame {
+    /// command fails: a count missing one node's keys would be wrong. On
+    /// MOVED, [`Session::route`] runs it again from the start, which is fine
+    /// because EXISTS changes nothing.
+    async fn exists(&mut self, ring: &Ring, keys: &[Bytes]) -> Frame {
         // BTreeMap so nodes are always asked in the same order.
         let mut by_owner: BTreeMap<&str, Vec<Bytes>> = BTreeMap::new();
         for key in keys {
-            let Some(owner) = self.ring.owner(key) else {
+            let Some(owner) = ring.owner(key) else {
                 return no_nodes();
             };
             by_owner.entry(owner).or_insert_with(|| vec![Bytes::from_static(b"EXISTS")]).push(key.clone());
@@ -76,7 +153,7 @@ impl Session {
 
         let mut total = 0;
         for (owner, args) in by_owner {
-            match ask(&mut self.nodes, &self.ring, owner, &args).await {
+            match ask(&mut self.nodes, owner, &args).await {
                 Frame::Integer(n) => total += n,
                 Frame::Error(e) => return Frame::Error(e),
                 other => return Frame::Error(format!("ERR unexpected EXISTS reply from {owner}: {other:?}")),
@@ -88,30 +165,18 @@ impl Session {
 
 /// Sends `args` to `owner` and returns its reply, or an error if the node
 /// can't be reached.
-async fn ask(nodes: &mut NodeClients, ring: &Ring, owner: &str, args: &[Bytes]) -> Frame {
+async fn ask(nodes: &mut NodeClients, owner: &str, args: &[Bytes]) -> Frame {
     match nodes.send(owner, args).await {
-        Ok(reply) => {
-            match &reply {
-                // Our ring says `owner` has this key but the node disagrees,
-                // so the nodes were given a different ring than this router.
-                Frame::Error(e) if e.starts_with("MOVED ") => eprintln!(
-                    "{owner} replied -{e} to {}; this router has ring epoch {}",
-                    describe(args),
-                    ring.epoch()
-                ),
-                _ => {}
-            }
-            reply
-        }
+        Ok(reply) => reply,
         Err(e) => Frame::Error(format!("ERR storage node {owner} is unavailable: {e}")),
     }
 }
 
-/// `GET "k"` style summary of a command for the log: name and first key.
-fn describe(args: &[Bytes]) -> String {
-    match args {
-        [name, key, ..] => format!("{} {:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(key)),
-        _ => format!("{args:?}"),
+/// The epoch in a node's `-MOVED <epoch>` reply, or `None` for any other reply.
+fn moved_epoch(reply: &Frame) -> Option<u64> {
+    match reply {
+        Frame::Error(e) => e.strip_prefix("MOVED ")?.trim().parse().ok(),
+        _ => None,
     }
 }
 
@@ -166,7 +231,7 @@ mod tests {
     use super::*;
 
     fn session() -> Session {
-        Session::new(Arc::new(Ring::new(1, 16, ["127.0.0.1:7001"])))
+        Session::new(Arc::new(RingCache::new("127.0.0.1:7000", Ring::new(1, 16, ["127.0.0.1:7001"]))))
     }
 
     async fn run(args: &[&str]) -> Frame {
@@ -209,6 +274,14 @@ mod tests {
     #[tokio::test]
     async fn test_exists_without_keys() {
         assert_eq!(run(&["EXISTS"]).await, Frame::error("ERR wrong number of arguments for 'exists' command"));
+    }
+
+    #[test]
+    fn test_moved_epoch() {
+        assert_eq!(moved_epoch(&Frame::error("MOVED 7")), Some(7));
+        assert_eq!(moved_epoch(&Frame::error("MOVED x")), None);
+        assert_eq!(moved_epoch(&Frame::error("ERR MOVED 7")), None);
+        assert_eq!(moved_epoch(&Frame::Simple("MOVED 7".into())), None);
     }
 
     #[tokio::test]

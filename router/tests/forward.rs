@@ -5,11 +5,11 @@ mod support;
 use common::{Client, Frame, Ring};
 use tokio::net::TcpListener;
 
-use support::{args, cluster, key_owned_by, set_ring, start_node, start_router};
+use support::{TestCluster, args, cluster, key_owned_by, set_ring, start_node, start_router_with_ring};
 
 #[tokio::test]
 async fn test_each_command_reaches_the_owner() {
-    let (nodes, ring, router) = cluster(2).await;
+    let TestCluster { nodes, ring, router, .. } = cluster(2).await;
     let mut client = Client::connect(&router).await.unwrap();
 
     for node in &nodes {
@@ -37,7 +37,7 @@ async fn test_each_command_reaches_the_owner() {
 
 #[tokio::test]
 async fn test_node_errors_come_back_unchanged() {
-    let (_, _, router) = cluster(2).await;
+    let router = cluster(2).await.router;
     let mut client = Client::connect(&router).await.unwrap();
 
     client.command(args(&["SET", "s", "v"])).await.unwrap();
@@ -55,7 +55,7 @@ async fn test_node_errors_come_back_unchanged() {
 
 #[tokio::test]
 async fn test_exists_counts_keys_across_nodes() {
-    let (nodes, ring, router) = cluster(3).await;
+    let TestCluster { nodes, ring, router, .. } = cluster(3).await;
     let mut client = Client::connect(&router).await.unwrap();
 
     // One key on each node, so a single EXISTS has to ask all three.
@@ -75,16 +75,17 @@ async fn test_exists_counts_keys_across_nodes() {
 }
 
 #[tokio::test]
-async fn test_moved_is_passed_back_to_the_client() {
+async fn test_moved_comes_back_if_no_newer_ring_can_be_found() {
     let a = start_node().await;
     let b = start_node().await;
     // The router thinks A and B share the keys, but the nodes were given a
-    // newer ring where A owns everything. B refuses its keys with MOVED.
+    // newer ring where A owns everything. B refuses its keys with MOVED, and
+    // this router's coordinator is down, so retrying can't help.
     let router_ring = Ring::new(1, 64, [a.clone(), b.clone()]);
     let node_ring = Ring::new(2, 64, [a.clone()]);
     set_ring(&a, &node_ring).await;
     set_ring(&b, &node_ring).await;
-    let router = start_router(router_ring.clone()).await;
+    let router = start_router_with_ring(router_ring.clone()).await;
 
     let mut client = Client::connect(&router).await.unwrap();
     let key = key_owned_by(&router_ring, &b);
@@ -100,7 +101,7 @@ async fn test_moved_is_passed_back_to_the_client() {
 async fn test_node_down_is_an_error_and_the_client_stays_connected() {
     // Reserve a port, then free it, so nothing is listening there.
     let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
-    let router = start_router(Ring::new(1, 64, [dead.clone()])).await;
+    let router = start_router_with_ring(Ring::new(1, 64, [dead.clone()])).await;
 
     let mut client = Client::connect(&router).await.unwrap();
     match client.command(args(&["GET", "k"])).await.unwrap() {

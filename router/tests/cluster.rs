@@ -4,14 +4,23 @@
 mod support;
 
 use common::{Client, Frame};
+use router::ring_cache::RingCache;
 
 use support::{args, cluster, key_count, start_router};
 
 #[tokio::test]
+async fn test_router_starts_with_the_coordinators_ring() {
+    let cluster = cluster(2).await;
+    let cache = RingCache::connect(cluster.coordinator.as_str()).await.unwrap();
+    assert_eq!(*cache.current(), cluster.ring);
+}
+
+#[tokio::test]
 async fn test_two_routers_see_the_same_data() {
-    let (_, ring, router_a) = cluster(3).await;
-    // A second router with the same flags builds the same ring.
-    let router_b = start_router(ring).await;
+    let cluster = cluster(3).await;
+    let router_a = cluster.router;
+    // A second router gets the same ring from the same coordinator.
+    let router_b = start_router(&cluster.coordinator).await;
     let mut a = Client::connect(&router_a).await.unwrap();
     let mut b = Client::connect(&router_b).await.unwrap();
 
@@ -31,15 +40,15 @@ async fn test_two_routers_see_the_same_data() {
 
 #[tokio::test]
 async fn test_keys_are_spread_over_every_node() {
-    let (nodes, _, router) = cluster(3).await;
-    let mut client = Client::connect(&router).await.unwrap();
+    let cluster = cluster(3).await;
+    let mut client = Client::connect(&cluster.router).await.unwrap();
     for i in 0..300 {
         let key = format!("spread{i}");
         assert_eq!(client.command(args(&["SET", &key, "v"])).await.unwrap(), Frame::ok());
     }
 
     let mut total = 0;
-    for node in &nodes {
+    for node in &cluster.nodes {
         let count = key_count(node).await;
         // With 64 vnodes each node gets roughly a third; just check nobody is left out.
         assert!(count > 30, "{node} holds only {count} of 300 keys");
@@ -51,7 +60,7 @@ async fn test_keys_are_spread_over_every_node() {
 
 #[tokio::test]
 async fn test_pipelined_replies_come_back_in_order() {
-    let (_, _, router) = cluster(3).await;
+    let router = cluster(3).await.router;
     let mut client = Client::connect(&router).await.unwrap();
 
     // Send 100 requests without reading, so the router has a backlog. They
@@ -75,7 +84,7 @@ async fn test_pipelined_replies_come_back_in_order() {
 
 #[tokio::test]
 async fn test_many_clients_at_once() {
-    let (_, _, router) = cluster(3).await;
+    let router = cluster(3).await.router;
 
     // 20 clients each push 50 items onto one shared list, and also write and
     // read back keys of their own. Nothing may be lost or mixed up.
@@ -104,7 +113,7 @@ async fn test_many_clients_at_once() {
 
 #[tokio::test]
 async fn test_a_client_hanging_up_does_not_affect_others() {
-    let (_, _, router) = cluster(2).await;
+    let router = cluster(2).await.router;
     let mut stays = Client::connect(&router).await.unwrap();
     {
         let mut leaves = Client::connect(&router).await.unwrap();

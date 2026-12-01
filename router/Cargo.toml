@@ -11,3 +11,4 @@ clap = { version = "4.4", features = ["derive"] }
 
 [dev-dependencies]
 storage = { path = "../storage" }
+coordinator = { path = "../coordinator" }

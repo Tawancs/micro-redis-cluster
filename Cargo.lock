@@ -128,6 +128,13 @@ dependencies = [
 [[package]]
 name = "coordinator"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "common",
+ "storage",
+ "tokio",
+]
 
 [[package]]
 name = "errno"
@@ -246,6 +253,7 @@ dependencies = [
  "bytes",
  "clap",
  "common",
+ "coordinator",
  "storage",
  "tokio",
 ]

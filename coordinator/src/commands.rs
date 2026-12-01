@@ -3,12 +3,16 @@
 //! - `PING [message]`
 //! - `RING`: the current ring as `[epoch, vnodes, node...]`, the same shape
 //!   `MRC.SETRING` takes, so [`common::Ring::from_frame`] reads it back.
+//! - `STATUS`: a human-readable report (epoch, each node's key count, the
+//!   running change), printed as-is by `cluster-ctl status`.
+//! - `ADDNODE <addr>`, `REMOVENODE <addr>`: not done yet (Step 7).
 //! - `SETRING <epoch> <vnodes> <node>...`: replace the ring by hand and push
 //!   it to the nodes, without moving keys. For tests only.
 
 use bytes::Bytes;
 use common::{Frame, Ring};
 
+use crate::nodes;
 use crate::state::Coordinator;
 
 /// Runs one request and returns the reply.
@@ -27,8 +31,45 @@ pub async fn execute(coordinator: &Coordinator, request: Frame) -> Frame {
         "RING" if rest.is_empty() => coordinator.ring().to_frame(),
         "RING" => wrong_args("ring"),
         "SETRING" => set_ring(coordinator, rest).await,
+        "STATUS" if rest.is_empty() => status(coordinator).await,
+        "STATUS" => wrong_args("status"),
+        // Membership changes need key migration, which comes in Step 7.
+        "ADDNODE" | "REMOVENODE" if rest.len() == 1 => {
+            Frame::Error(format!("ERR {name} is not implemented yet"))
+        }
+        "ADDNODE" | "REMOVENODE" => wrong_args(&name.to_lowercase()),
         _ => Frame::Error(format!("ERR unknown command '{name}'")),
     }
+}
+
+/// `STATUS`, as text like Redis's `INFO`:
+///
+/// ```text
+/// epoch: 1
+/// vnodes: 128
+/// nodes: 2
+///   127.0.0.1:7001 keys=10
+///   127.0.0.1:7002 unreachable (Connection refused (os error 111))
+/// change: none
+/// ```
+async fn status(coordinator: &Coordinator) -> Frame {
+    // Snapshot first: the counts are asked over the network, and the ring
+    // must not be locked meanwhile.
+    let ring = coordinator.ring();
+    let counts = nodes::key_counts(ring.nodes()).await;
+
+    let mut out = format!("epoch: {}\nvnodes: {}\nnodes: {}\n", ring.epoch(), ring.vnodes(), ring.nodes().len());
+    for (node, count) in ring.nodes().iter().zip(counts) {
+        match count {
+            Ok(n) => out.push_str(&format!("  {node} keys={n}\n")),
+            Err(e) => out.push_str(&format!("  {node} {e}\n")),
+        }
+    }
+    match coordinator.progress() {
+        Some(progress) => out.push_str(&format!("change: {progress}\n")),
+        None => out.push_str("change: none\n"),
+    }
+    Frame::Bulk(out.into())
 }
 
 async fn set_ring(coordinator: &Coordinator, args: &[Bytes]) -> Frame {
@@ -95,6 +136,14 @@ mod tests {
         let reply = run(&c, &["RING"]).await;
         assert_eq!(Ring::from_frame(&reply).unwrap(), ring);
         assert_eq!(run(&c, &["RING", "x"]).await, Frame::error("ERR wrong number of arguments for 'ring' command"));
+    }
+
+    #[tokio::test]
+    async fn test_membership_changes_are_not_done_yet() {
+        let c = Coordinator::new(Ring::default());
+        assert_eq!(run(&c, &["ADDNODE", "127.0.0.1:7004"]).await, Frame::error("ERR ADDNODE is not implemented yet"));
+        assert_eq!(run(&c, &["removenode", "x"]).await, Frame::error("ERR REMOVENODE is not implemented yet"));
+        assert_eq!(run(&c, &["ADDNODE"]).await, Frame::error("ERR wrong number of arguments for 'addnode' command"));
     }
 
     #[tokio::test]

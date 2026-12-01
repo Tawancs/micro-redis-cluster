@@ -128,3 +128,41 @@ async fn test_setring_keeps_old_ring_if_a_node_is_down() {
     assert_eq!(coordinator_ring(&coordinator).await.epoch(), 1);
     assert_eq!(node_ring(&a).await, ring2);
 }
+
+/// Helper: `STATUS` from the coordinator, as text.
+async fn status(coordinator: &str) -> String {
+    let mut client = Client::connect(coordinator).await.unwrap();
+    match client.command(["STATUS"]).await.unwrap() {
+        Frame::Bulk(text) => String::from_utf8(text.to_vec()).unwrap(),
+        other => panic!("STATUS replied {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_status_shows_epoch_and_key_counts() {
+    let a = start_node().await;
+    let ring = Ring::new(1, 32, [a.clone()]);
+    let coordinator = start_coordinator(ring).await;
+    assert_eq!(status(&coordinator).await, format!("epoch: 1\nvnodes: 32\nnodes: 1\n  {a} keys=0\nchange: none\n"));
+
+    // Counts follow writes.
+    let mut client = Client::connect(&a).await.unwrap();
+    client.command(["SET", "x", "1"]).await.unwrap();
+    client.command(["RPUSH", "l", "a", "b"]).await.unwrap();
+    assert!(status(&coordinator).await.contains(&format!("  {a} keys=2\n")));
+}
+
+#[tokio::test]
+async fn test_status_reports_a_node_that_is_down() {
+    let a = start_node().await;
+    let dead = dead_addr().await;
+    // Build the coordinator by hand: startup would refuse a dead node.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = listener.local_addr().unwrap().to_string();
+    let ring = Ring::new(1, 32, [a.clone(), dead.clone()]);
+    tokio::spawn(server::run(listener, Arc::new(Coordinator::new(ring))));
+
+    let text = status(&coordinator).await;
+    assert!(text.contains(&format!("  {a} keys=0\n")), "{text}");
+    assert!(text.contains(&format!("  {dead} unreachable (")), "{text}");
+}

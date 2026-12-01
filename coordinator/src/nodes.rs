@@ -1,4 +1,5 @@
-//! Talking to storage nodes: giving them the ring (`MRC.SETRING`).
+//! Talking to storage nodes: giving them the ring (`MRC.SETRING`) and asking
+//! how many keys they hold (`MRC.KEYCOUNT`).
 
 use std::time::Duration;
 
@@ -101,4 +102,34 @@ pub async fn push_initial(ring: &Ring) -> Result<(), String> {
         pending = failures.into_iter().map(|(node, _)| node).collect();
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Asks one node how many keys it holds (`MRC.KEYCOUNT`).
+pub async fn key_count(node: &str) -> Result<i64, String> {
+    let attempt = async {
+        let mut client = Client::connect(node).await?;
+        client.command(["MRC.KEYCOUNT"]).await
+    };
+    match timeout(NODE_TIMEOUT, attempt).await {
+        Ok(Ok(Frame::Integer(n))) => Ok(n),
+        Ok(Ok(Frame::Error(e))) => Err(format!("-{e}")),
+        Ok(Ok(other)) => Err(format!("unexpected reply {other:?}")),
+        Ok(Err(e)) => Err(format!("unreachable ({e})")),
+        Err(_) => Err("unreachable (timed out)".into()),
+    }
+}
+
+/// [`key_count`] for every node at the same time, in the order given.
+pub async fn key_counts(nodes: &[String]) -> Vec<Result<i64, String>> {
+    let mut asks = JoinSet::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let node = node.clone();
+        asks.spawn(async move { (i, key_count(&node).await) });
+    }
+    let mut counts = vec![Err(String::new()); nodes.len()];
+    while let Some(joined) = asks.join_next().await {
+        let (i, count) = joined.expect("key count task panicked");
+        counts[i] = count;
+    }
+    counts
 }

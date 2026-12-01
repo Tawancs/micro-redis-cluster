@@ -267,3 +267,43 @@ async fn test_migrate_with_nothing_to_move_is_ok() {
     assert_eq!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(0));
     assert_eq!(send(&mut client, &["MRC.MIGRATE"]).await, Frame::ok());
 }
+
+#[tokio::test]
+async fn test_setring_drops_keys_the_node_no_longer_owns() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    let new = Ring::new(2, 128, [a.addr.as_str(), OTHER]);
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+
+    let staying = keys_owned_by(&new, &a.addr, 5);
+    let moving = keys_owned_by(&new, OTHER, 5);
+    for key in staying.iter().chain(&moving) {
+        send(&mut client, &["SET", key, "v"]).await;
+    }
+    assert_eq!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(5));
+
+    assert_eq!(send_ring(&mut client, "MRC.SETRING", &new).await, Frame::ok());
+    assert_eq!(send(&mut client, &["MRC.KEYCOUNT"]).await, Frame::Integer(5));
+    for key in &moving {
+        // Gone, and the freeze is over: MOVED, not TRYAGAIN.
+        assert_eq!(send(&mut client, &["SET", key, "v2"]).await, Frame::Error("MOVED 2".into()));
+    }
+    for key in &staying {
+        assert_eq!(send(&mut client, &["GET", key]).await, Frame::bulk("v"));
+    }
+    assert_eq!(a.view.read().unwrap().pending(), None);
+}
+
+#[tokio::test]
+async fn test_setring_retry_and_stale_ring_delete_nothing() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    let ring = Ring::new(2, 128, [a.addr.as_str()]);
+    send_ring(&mut client, "MRC.SETRING", &ring).await;
+    send(&mut client, &["SET", "k", "v"]).await;
+
+    // Same epoch (a retry) and an older one: no keys are touched.
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(2, 128, [OTHER])).await;
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [OTHER])).await;
+    assert_eq!(send(&mut client, &["GET", "k"]).await, Frame::bulk("v"));
+}

@@ -163,9 +163,16 @@ impl NodeView {
     }
 
     /// Installs `ring` only if its epoch is newer than the current one.
+    ///
+    /// Installing a ring finishes any migration up to that epoch, so the
+    /// pending ring is dropped and frozen keys are no longer frozen (they now
+    /// belong to someone else, and get `-MOVED`).
     pub fn install_ring(&mut self, ring: Ring) -> InstallOutcome {
         let current = self.ring.epoch();
         if ring.epoch() > current {
+            if self.pending.as_ref().is_some_and(|p| p.epoch() <= ring.epoch()) {
+                self.pending = None;
+            }
             self.ring = ring;
             InstallOutcome::Installed
         } else if ring.epoch() == current {
@@ -347,6 +354,21 @@ mod tests {
         assert_eq!(with_writable_keys(&view, std::slice::from_ref(&moving), || "ran"), Err("TRYAGAIN".to_string()));
         // Reads go through with_owned_keys and still work.
         assert_eq!(with_owned_keys(&view, &[moving], || "ran"), Ok("ran"));
+    }
+
+    #[test]
+    fn test_installing_the_new_ring_ends_the_freeze() {
+        let mut view = NodeView::new(A);
+        view.install_ring(Ring::new(1, 128, [A]));
+        let new_ring = Ring::new(2, 128, [A, B]);
+        let moving = key_owned_by(&new_ring, B);
+        view.freeze(new_ring.clone());
+
+        assert_eq!(view.install_ring(new_ring), InstallOutcome::Installed);
+        assert_eq!(view.pending(), None);
+        assert!(!view.is_frozen(&moving));
+        // The key moved away, so it is MOVED now, not TRYAGAIN.
+        assert_eq!(view.check_writable(&moving), Err("MOVED 2".to_string()));
     }
 
     #[test]

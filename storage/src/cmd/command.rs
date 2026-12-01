@@ -89,7 +89,7 @@ impl Command {
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::MrcRing(cmd) => cmd.execute(view),
-            Command::MrcSetRing(cmd) => cmd.execute(view),
+            Command::MrcSetRing(cmd) => cmd.execute(db, view),
             Command::MrcKeyCount(cmd) => cmd.execute(db),
             Command::MrcFreeze(cmd) => cmd.execute(db, view),
             Command::MrcUnfreeze(cmd) => cmd.execute(view),

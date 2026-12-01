@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::{Client, Frame, Ring};
 
-use support::{args, cluster, dead_addr, key_owned_by, start_coordinator, start_node, start_stale_router};
+use support::{
+    args, cluster, dead_addr, key_count, key_owned_by, start_coordinator, start_node, start_stale_router,
+};
 
 /// Helper: sends a ring command (`MRC.FREEZE`, ...) straight to a node.
 async fn send_ring(node: &str, cmd: &'static str, ring: &Ring) -> Frame {
@@ -85,4 +87,82 @@ async fn test_router_refetches_the_ring_when_a_removed_node_is_gone() {
         let on_a = key_owned_by(&old, &a);
         assert_eq!(client.command(args(&["EXISTS", &key, &on_a])).await.unwrap(), Frame::Integer(1));
     }
+}
+
+/// Helper: `ADDNODE` / `REMOVENODE` on the coordinator; panics unless `+OK`.
+async fn change(coordinator: &str, cmd: &str, node: &str) {
+    let mut client = Client::connect(coordinator).await.unwrap();
+    let reply = client.command([cmd.to_string(), node.to_string()]).await.unwrap();
+    assert_eq!(reply, Frame::ok(), "{cmd} {node}");
+}
+
+#[tokio::test]
+async fn test_no_acknowledged_write_is_lost_while_nodes_come_and_go() {
+    let c = cluster(3).await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // 8 clients write through the router the whole time: each SETs its own
+    // string keys and RPUSHes to lists shared by everyone. Every reply must
+    // be a success; anything else would fail an mrc-check run.
+    let mut writers = Vec::new();
+    for w in 0..8 {
+        let (router, stop) = (c.router.clone(), stop.clone());
+        writers.push(tokio::spawn(async move {
+            let mut client = Client::connect(&router).await.unwrap();
+            let mut last = std::collections::HashMap::new();
+            let mut pushed = Vec::new();
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let (key, value) = (format!("w{w}-s{}", i % 40), format!("w{w}-{i}"));
+                assert_eq!(client.command(args(&["SET", &key, &value])).await.unwrap(), Frame::ok());
+                last.insert(key, value.clone());
+                let list = format!("list{}", i % 10);
+                match client.command(args(&["RPUSH", &list, &value])).await.unwrap() {
+                    Frame::Integer(_) => pushed.push((list, value)),
+                    other => panic!("RPUSH {list} replied {other:?}"),
+                }
+                i += 1;
+            }
+            (last, pushed)
+        }));
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let added = start_node().await;
+    change(&c.coordinator, "ADDNODE", &added).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    change(&c.coordinator, "REMOVENODE", &c.nodes[0]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    // Every last SET is still there, and every push is in its list once.
+    let mut client = Client::connect(&c.router).await.unwrap();
+    let mut all_pushed: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for writer in writers {
+        let (last, pushed) = writer.await.unwrap();
+        for (key, value) in last {
+            assert_eq!(client.command(args(&["GET", &key])).await.unwrap(), Frame::bulk(value), "{key}");
+        }
+        for (list, value) in pushed {
+            all_pushed.entry(list).or_default().push(value);
+        }
+    }
+    for (list, mut expected) in all_pushed {
+        let Frame::Array(items) = client.command(args(&["LRANGE", &list, "0", "-1"])).await.unwrap() else {
+            panic!("LRANGE {list} is not an array");
+        };
+        let mut got: Vec<String> = items
+            .into_iter()
+            .map(|item| match item {
+                Frame::Bulk(b) => String::from_utf8(b.to_vec()).unwrap(),
+                other => panic!("list item {other:?}"),
+            })
+            .collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected, "{list}");
+    }
+    // The removed node handed everything over.
+    assert_eq!(key_count(&c.nodes[0]).await, 0);
+    assert!(key_count(&added).await > 0);
 }

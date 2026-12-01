@@ -9,7 +9,10 @@ use crate::db::{Db, BlockingAction};
 use crate::db::errors::{ERR_TIMEOUT_NEGATIVE, ERR_TIMEOUT_NOT_FLOAT};
 
 use crate::cmd::redis::{ping, get, set, select, exists, lpush, rpush, lrange, llen, blpop, brpop};
-use crate::cmd::internal::{keycount as mrc_keycount, ring as mrc_ring, setring as mrc_setring};
+use crate::cmd::internal::{
+    freeze as mrc_freeze, import as mrc_import, keycount as mrc_keycount, migrate as mrc_migrate,
+    ring as mrc_ring, setring as mrc_setring, unfreeze as mrc_unfreeze,
+};
 
 pub enum Command {
     Ping(ping::Ping) ,
@@ -27,6 +30,10 @@ pub enum Command {
     MrcRing(mrc_ring::MrcRing),
     MrcSetRing(mrc_setring::MrcSetRing),
     MrcKeyCount(mrc_keycount::MrcKeyCount),
+    MrcFreeze(mrc_freeze::MrcFreeze),
+    MrcUnfreeze(mrc_unfreeze::MrcUnfreeze),
+    MrcImport(mrc_import::MrcImport),
+    MrcMigrate(mrc_migrate::MrcMigrate),
 }
 
 impl Command {
@@ -59,6 +66,10 @@ impl Command {
             "MRC.RING" => Ok(Command::MrcRing(mrc_ring::MrcRing::parse(&mut iter)?)),
             "MRC.SETRING" => Ok(Command::MrcSetRing(mrc_setring::MrcSetRing::parse(&mut iter)?)),
             "MRC.KEYCOUNT" => Ok(Command::MrcKeyCount(mrc_keycount::MrcKeyCount::parse(&mut iter)?)),
+            "MRC.FREEZE" => Ok(Command::MrcFreeze(mrc_freeze::MrcFreeze::parse(&mut iter)?)),
+            "MRC.UNFREEZE" => Ok(Command::MrcUnfreeze(mrc_unfreeze::MrcUnfreeze::parse(&mut iter)?)),
+            "MRC.IMPORT" => Ok(Command::MrcImport(mrc_import::MrcImport::parse(&mut iter)?)),
+            "MRC.MIGRATE" => Ok(Command::MrcMigrate(mrc_migrate::MrcMigrate::parse(&mut iter)?)),
             _ => Ok(Command::Unknown(cmd_name)),
         }
     }
@@ -78,8 +89,12 @@ impl Command {
             Command::BlPop(cmd) => cmd.execute(db, *current_db).await,
             Command::BrPop(cmd) => cmd.execute(db, *current_db).await,
             Command::MrcRing(cmd) => cmd.execute(view),
-            Command::MrcSetRing(cmd) => cmd.execute(view),
+            Command::MrcSetRing(cmd) => cmd.execute(db, view),
             Command::MrcKeyCount(cmd) => cmd.execute(db),
+            Command::MrcFreeze(cmd) => cmd.execute(db, view),
+            Command::MrcUnfreeze(cmd) => cmd.execute(view),
+            Command::MrcImport(cmd) => cmd.execute(db, view),
+            Command::MrcMigrate(cmd) => cmd.execute(db, view).await,
             Command::Unknown(cmd_name) => Frame::Error(format!("ERR unknown command '{}'", cmd_name)),
         }
     }

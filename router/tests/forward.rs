@@ -75,11 +75,12 @@ async fn test_exists_counts_keys_across_nodes() {
 }
 
 #[tokio::test]
-async fn test_moved_is_passed_back_to_the_client() {
+async fn test_moved_comes_back_if_no_newer_ring_can_be_found() {
     let a = start_node().await;
     let b = start_node().await;
     // The router thinks A and B share the keys, but the nodes were given a
-    // newer ring where A owns everything. B refuses its keys with MOVED.
+    // newer ring where A owns everything. B refuses its keys with MOVED, and
+    // this router's coordinator is down, so retrying can't help.
     let router_ring = Ring::new(1, 64, [a.clone(), b.clone()]);
     let node_ring = Ring::new(2, 64, [a.clone()]);
     set_ring(&a, &node_ring).await;

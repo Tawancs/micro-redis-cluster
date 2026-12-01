@@ -1,5 +1,125 @@
 # micro-redis-cluster
 
+A sharded key-value store that speaks the Redis protocol (RESP2). Keys are
+spread over several storage nodes with a consistent hash ring. Nodes can be
+added and removed while clients keep reading and writing, and no acknowledged
+write is lost.
+
+```
+redis-cli ──RESP──► router(s) ──RESP──► storage nodes  ◄── coordinator ◄── cluster-ctl
+                       │   ▲                 │  ▲              │
+                       │   └── MOVED/TRYAGAIN┘  └─ internal ───┘
+                       └──── "give me the ring" ──────────────►┘
+```
+
+| Crate | Role |
+|---|---|
+| `storage` | One storage node: GET, SET, EXISTS, LPUSH, RPUSH, LRANGE, LLEN, plus the internal `MRC.*` commands. Checks ownership of every key itself. |
+| `router` | What clients connect to. Forwards each command to the key's owner and retries on `-MOVED`, `-TRYAGAIN` and broken connections. |
+| `coordinator` | Holds the ring, runs `ADDNODE` and `REMOVENODE`. `cluster-ctl` is its command-line client. |
+| `common` | The hash ring, the RESP parser and a RESP client, shared by all of the above. |
+| `experiments` | The measurements in [Experiments](#experiments). |
+| `mrc-check` | The course's correctness checker. A separate package, outside the workspace. |
+
+## Running it
+
+You need Rust (stable) and `redis-cli`. The experiments also use
+`redis-benchmark` and Python with matplotlib (`brew install redis`,
+`pip3 install matplotlib`).
+
+### Start a cluster
+
+```bash
+./scripts/cluster.sh    # builds, then starts 1 coordinator, 3 storage nodes, 2 routers
+./scripts/stop.sh       # stops everything cluster.sh and start-node.sh started
+```
+
+| Process | Address |
+|---|---|
+| Coordinator | `127.0.0.1:7000` |
+| Storage nodes | `127.0.0.1:7001` to `7003` |
+| Routers | `127.0.0.1:6379` and `127.0.0.1:6380` |
+| Nodes from `start-node.sh` | `127.0.0.1:7100 + MRC_NODE_SEQ` |
+
+Logs and PID files go to `logs/`. `cluster.sh` reads `NODE_PORTS`,
+`ROUTER_PORTS`, `COORDINATOR_PORT` and `VNODES` (default 128) to change the
+layout, for example `ROUTER_PORTS=6379 ./scripts/cluster.sh` for one router.
+
+> **macOS:** AirPlay Receiver listens on port 7000, so `cluster.sh` reports
+> `127.0.0.1:7000 is already in use`. Turn it off in System Settings > General >
+> AirDrop & Handoff, or use another port: `COORDINATOR_PORT=7010 ./scripts/cluster.sh`,
+> and pass `--coordinator 127.0.0.1:7010` to `cluster-ctl`. Every script reads
+> `COORDINATOR_PORT`.
+
+### Talk to it
+
+Any router serves any key:
+
+```bash
+redis-cli -p 6379 SET greeting hello
+redis-cli -p 6380 GET greeting              # "hello", through the other router
+redis-cli -p 6379 RPUSH queue a b c
+redis-cli -p 6379 LRANGE queue 0 -1
+```
+
+Supported: `PING`, `SELECT 0`, `GET`, `SET`, `EXISTS` (keys may be on
+different nodes), `LPUSH`, `RPUSH`, `LRANGE`, `LLEN`. `BLPOP` and `BRPOP` are
+refused: a client blocked on one node couldn't be woken by a push that went to
+another.
+
+### Add and remove nodes
+
+```bash
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 status
+MRC_NODE_SEQ=1 ./scripts/start-node.sh      # a fresh, empty node: prints 127.0.0.1:7101
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 add-node 127.0.0.1:7101
+./target/release/cluster-ctl --coordinator 127.0.0.1:7000 remove-node 127.0.0.1:7001
+./scripts/stop-node.sh 127.0.0.1:7001       # only once remove-node has finished
+```
+
+`add-node` and `remove-node` exit 0 only once the change has fully finished
+(keys copied, every node on the new ring). `status` shows the ring epoch, each
+node's key count and the change that is running, if any.
+
+### Check correctness with mrc-check
+
+```bash
+./scripts/check.sh            # one run on a fresh cluster
+./scripts/check.sh -n 10      # ten runs; a race usually shows up only once in a while
+./scripts/check.sh -n 3 -- --strict
+```
+
+Each run starts a fresh cluster, runs mrc-check through both routers with the
+default schedule (pause the second router with `SIGSTOP`, add a node while it is
+paused, resume it, remove a node and shut it down), then stops everything.
+Arguments after `--` go to mrc-check. `check.sh` builds `mrc-check/` into
+`target/release/mrc-check` unless `mrc-check` is on your PATH. Each run's output
+goes to `logs/checks/run-<n>.txt`, and the history of a failed run to
+`run-<n>.jsonl` (re-check it with `mrc-check check <file>`).
+
+To run mrc-check by hand against a cluster started with `cluster.sh`:
+
+```bash
+./target/release/mrc-check run \
+  --router 127.0.0.1:6379 --router 127.0.0.1:6380 \
+  --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003 \
+  --start-node ./scripts/start-node.sh --stop-node ./scripts/stop-node.sh \
+  --ctl './target/release/cluster-ctl --coordinator 127.0.0.1:7000' \
+  --router-pid @logs/router-6380.pid
+```
+
+For the demo, add `--schedule "" --duration 120` so mrc-check only drives
+traffic, and run `cluster-ctl add-node` and `remove-node` by hand in another
+terminal while it runs.
+
+### Tests and experiments
+
+```bash
+cargo test --workspace         # unit and integration tests, on real nodes over TCP
+cargo clippy --workspace --all-targets
+./scripts/run-experiments.sh   # every experiment; results and plots in experiments/results/
+```
+
 ## Migration protocol
 
 This section describes how keys move between storage nodes when a node is
@@ -315,3 +435,217 @@ That is outside what this project needs.
 - **Router (Step 7):** retry `-TRYAGAIN` with backoff and no refetch; on a
   connection error, force a ring refetch and retry; all of it inside one
   ~20 s budget per command, shared with the existing `-MOVED` retries.
+
+## Ownership checks and stale routers
+
+The migration protocol above relies on one property: **a storage node decides
+for itself whether it may run a command**, using its own ring. Routers are only
+a fast path. This section shows how that check is built and how a router that
+is behind, or was paused, catches up.
+
+### On the storage node
+
+- Every node keeps a `NodeView`: its current ring and, during a change, the
+  pending ring from `MRC.FREEZE`. It sits behind one `RwLock`.
+- Every keyed command goes through `storage::cluster::with_owned_keys` (reads)
+  or `with_writable_keys` (writes). Each takes the read lock, checks every key
+  (`-MOVED <epoch>` if the node doesn't own it, `-TRYAGAIN` if a write hits a
+  frozen key), and runs the command **while still holding the lock**. The
+  command itself is a plain closure, so it can't `.await` and stretch the
+  critical section.
+- `MRC.SETRING` and `MRC.FREEZE` take the write lock. So a ring change or a
+  freeze lands either before the check or after the command, never between
+  them. This closes the check-then-act race: without it, a node could say
+  "I own this key", have the ring flip, and then write a key it no longer owns.
+- `EXISTS` with several keys is refused as a whole if any key isn't the node's.
+  The router splits it by owner first, so this only happens with a stale ring.
+- A freshly started node has an empty ring and refuses every key until the
+  coordinator gives it one, so it can't serve data by accident.
+
+### On the router
+
+- Each router keeps a `RingCache`: the latest ring it fetched from the
+  coordinator (`RING`). Every command routes with one snapshot of it, so the
+  owner can't change halfway through a command.
+- When a node answers `-MOVED <epoch>` with an epoch newer than the router's,
+  the router refetches the ring and retries at once. Many connections that hit
+  `-MOVED` together share a single fetch.
+- On `-TRYAGAIN` the router waits (5 ms, doubling up to 100 ms) and retries at
+  the same node. The ring hasn't changed yet, so there is nothing to fetch.
+- If a node can't be reached (refused, reset, EOF), the router refetches the
+  ring even without a newer epoch to ask for. This is the paused-router case: a
+  node was removed and shut down while the router was stopped, so no node will
+  ever send it `-MOVED`.
+- All retries for one command share a budget of 20 s (`--retry-budget-ms`),
+  below mrc-check's 30 s operation timeout. Only when it runs out does the
+  client see the last error.
+
+### Why a paused router is harmless
+
+A router stopped with `SIGSTOP` wakes up with an old ring and requests already
+in hand. It sends them to the owners in that old ring. Each node checks the key
+against its own, newer ring when the command runs, so it answers `-TRYAGAIN`
+(still migrating) or `-MOVED` (moved away), and the write lands nowhere wrong.
+If the old owner is gone altogether, the connection error makes the router
+refetch. The client only sees a slower reply. `scripts/check.sh` tests exactly
+this: mrc-check pauses one of two routers, adds a node while it is paused,
+resumes it, then removes a node and shuts it down.
+
+## Experiments
+
+All numbers below come from `./scripts/run-experiments.sh` on a MacBook Pro
+(Apple silicon), everything on loopback. The raw CSVs and plots are in
+[`experiments/results/`](experiments/results/).
+
+### 1. Balance: how evenly keys spread
+
+`ring-stats` places 100,000 keys (`key:0` to `key:99999`) on rings with 1, 10,
+100 and 1,000 vnodes per node, using the cluster's own `common::Ring`.
+"max/avg" is the busiest node's key count divided by the average (1.00 is
+perfect).
+
+| vnodes | 3 nodes | 5 nodes | 10 nodes |
+|---:|---:|---:|---:|
+| 1 | 2.12 | 1.75 | 3.50 |
+| 10 | 1.22 | 1.22 | 1.85 |
+| 100 | 1.05 | 1.13 | 1.17 |
+| 1,000 | 1.03 | 1.05 | 1.04 |
+
+![Balance](experiments/results/balance.png)
+
+With one point per node, a node's share is just the gap before its point, so
+one node can get 3.5 times its fair share. More points average the gaps out:
+the spread shrinks roughly like 1/√vnodes. The cluster uses 128, which keeps
+the busiest node within about 15% of the average. 1,000 would be within 5%,
+but every ring rebuild and lookup table gets 8 times bigger.
+
+### 2. Movement: how many keys change owner
+
+The fraction of the 100,000 keys whose owner changes when one node is added
+(removing it again moves exactly the same keys back):
+
+| Change | ring, 1 vnode | ring, 100 vnodes | ring, 1,000 vnodes | `hash mod N` | ideal |
+|---|---:|---:|---:|---:|---:|
+| 3 → 4 nodes | 0.390 | 0.263 | 0.244 | 0.746 | 0.250 |
+| 5 → 6 nodes | 0.132 | 0.151 | 0.162 | 0.834 | 0.167 |
+| 10 → 11 nodes | 0.012 | 0.087 | 0.085 | 0.909 | 0.091 |
+
+![Movement](experiments/results/movement.png)
+
+The ideal is `1/(N+1)`: only the keys the new node should own. With enough
+vnodes the ring stays close to that. `hash mod N` moves almost everything,
+`1 - 1/(N+1)` of the keys, because changing N changes nearly every key's
+remainder. With 1 vnode the result is luck: the new point may land in a big
+gap (0.39) or a tiny one (0.012).
+
+### 3. Latency during add-node
+
+`migration-latency` writes 100,000 keys of 100 bytes through a router, runs
+16 clients doing GET/SET at 4,000 requests/s, and sends `ADDNODE` after 5 s.
+It knows from the rings which 27,964 keys move. The add-node took 235 ms.
+
+| Phase | Keys | Requests | p50 | p99 | max | Errors |
+|---|---|---:|---:|---:|---:|---:|
+| before | moved | 5,516 | 0.36 ms | 0.85 ms | 1.6 ms | 0 |
+| before | unmoved | 14,488 | 0.36 ms | 0.84 ms | 1.6 ms | 0 |
+| during | moved | 40 | 2.7 ms | 269 ms | 269 ms | 0 |
+| during | unmoved | 87 | 0.21 ms | 5.2 ms | 5.2 ms | 0 |
+| after | moved | 5,534 | 0.26 ms | 1.0 ms | 4.1 ms | 0 |
+| after | unmoved | 14,259 | 0.26 ms | 0.91 ms | 4.2 ms | 0 |
+
+![Latency during add-node](experiments/results/latency.png)
+
+Only writes to moving keys wait: they get `-TRYAGAIN` until the key's new owner
+takes over, so they can take as long as the whole copy (here up to 269 ms).
+Keys that don't move are never frozen and stay at sub-millisecond latency. No
+client saw an error. The clients are closed-loop (each waits for its reply
+before sending the next), so a client stuck on a frozen key sends nothing
+else. That is why the "during" rows have few requests.
+
+### 4. Router overhead
+
+`scripts/bench-overhead.sh` runs `redis-benchmark -n 100000 -c 50` on a
+one-node cluster, once straight to the node and once through a router:
+
+| Command | Direct (req/s) | Router (req/s) | Direct p50 | Router p50 |
+|---|---:|---:|---:|---:|
+| SET | 224,215 | 121,359 | 0.11 ms | 0.33 ms |
+| GET | 208,768 | 122,699 | 0.11 ms | 0.33 ms |
+| LPUSH | 234,192 | 121,655 | 0.11 ms | 0.31 ms |
+| RPUSH | 235,849 | 122,249 | 0.11 ms | 0.33 ms |
+
+![Router overhead](experiments/results/overhead.png)
+
+The router roughly halves throughput and adds about 0.2 ms per request: every
+command now crosses two TCP hops instead of one, and the router parses each
+request to find its key. The router sends one command at a time per client
+connection and waits for the reply, so it doesn't batch pipelined requests to
+the node. That is the next thing to improve if throughput mattered.
+
+### Correctness: mrc-check
+
+`./scripts/check.sh -n 10` passed 10 of 10 runs: two routers, about 117,000
+operations per run, one router paused while a node is added, then a node
+removed and shut down. Every run had 0 error replies, 0 timeouts and no safety
+violations. The max latency in each run, about 2.5 s, is a request that waited
+in the paused router for the whole 2 s pause plus the add-node.
+
+## Where AI got it wrong
+
+I used an AI assistant throughout this project. These are the places where it
+was wrong and I caught it, starting with the one that mattered most.
+
+### The first migration plan would have lost writes
+
+Before writing any migration code, the AI drafted the migration protocol in
+this README. I reviewed it against the failure model (no crashes, a reliable
+but slow network, routers that can be paused) and mrc-check's rules, and found
+four real gaps:
+
+1. **A paused router plus remove-node failed the client.** The plan said the
+   router refetches the ring only on `-MOVED`, and on a broken connection it
+   "reconnects once and retries". But if node `X` is removed and shut down while
+   a router is paused, the router wakes up and sends to `X`, which is gone. It
+   gets a connection error, never a `-MOVED`, so it retried the dead address and
+   then returned an error. With `--max-failed-ops 0`, that fails mrc-check.
+   **Fix:** on any connection error, refetch the ring even without a newer
+   epoch and retry at the new owner. Storage nodes also never close idle router
+   connections, so a broken connection always means the node is really gone,
+   and a retried `RPUSH` can't run twice.
+2. **Sources were chosen by the keys they stored.** For add-node, the plan froze
+   only "the nodes that own at least one key" that moves. A node with no key in
+   a moving arc yet wasn't frozen, so a client could write a brand-new key into
+   that arc during the copy and get `+OK`. That key was never copied, and the
+   source deleted it at the flip: an acknowledged write lost, with no crash
+   needed. **Fix:** the coordinator freezes and migrates on every member. A node
+   whose arcs don't change just freezes 0 keys.
+3. **`MRC.IMPORT` didn't hold the ring lock.** `IMPORT` skips the ownership
+   check and refuses only if the destination's epoch is already new. Without
+   the lock, a slow or retried import could pass that check, then `SETRING`
+   could flip the node and a client write land, and only then the import would
+   overwrite the newer value. **Fix:** the epoch check and the write happen
+   under the ring read lock, like every client command.
+4. **The router's retry budget was "a few seconds".** A slow migration keeps
+   keys frozen for longer than that, so the router would give up and show the
+   client an error while it still had most of mrc-check's 30 s timeout left.
+   **Fix:** a 20 s budget per command, shared by `-TRYAGAIN`, `-MOVED` and
+   connection-error retries.
+
+All four went into the plan before Step 6 started, so the code was written
+against the fixed design. The first one is exactly what Step 8 tests: mrc-check
+pauses a router, a node is removed and shut down with `scripts/stop-node.sh`,
+and the router has to recover. It passes 10 runs out of 10.
+
+What I took from it: the AI's plan read convincingly and covered the happy
+path, but it had not been checked against the failure model case by case.
+Walking through each failure (paused router, slow copy, retried message, empty
+node) on paper is what found the gaps.
+
+### Smaller mistakes
+
+- **A wrong claim about epochs.** While I added node 7003 by hand, the
+  AI said a router still on epoch 1 "would log a mismatch" against nodes on
+  epoch 2. That's not how the ring works: owners depend only on the node list
+  and the vnode count, and the epoch is just a version number. Nothing logs a
+  mismatch. A node only refuses a key it doesn't own (`-MOVED`). I questioned
+  it, and the claim was withdrawn.

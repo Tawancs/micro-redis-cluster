@@ -341,3 +341,110 @@ async fn test_add_node_and_remove_node_move_every_key() {
     assert_all_keys_at_owners(&ring3, &written).await;
     assert!(status(&coordinator).await.ends_with("change: none\n"));
 }
+
+#[tokio::test]
+async fn test_add_node_aborts_and_unfreezes_when_the_copy_fails() {
+    let (a, n) = (start_node().await, start_node().await);
+    let ring1 = Ring::new(1, 32, [a.clone()]);
+    let coordinator = start_coordinator(ring1.clone()).await;
+    write_keys(&ring1, 20).await;
+    // N already follows a newer ring, so it refuses every import: a real
+    // error from MIGRATE, not slowness.
+    nodes::push_ring(&n, &Ring::new(9, 32, [n.clone()])).await.unwrap();
+
+    match ask(&coordinator, &["ADDNODE", &n]).await {
+        Frame::Error(e) => {
+            assert!(e.starts_with(&format!("ERR add-node {n} aborted, ring stays at epoch 1: copy failed on {a}")), "{e}");
+            assert!(e.contains("stale import"), "{e}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    // Nothing changed: same ring everywhere, and A takes writes to the keys
+    // that would have moved (no -TRYAGAIN left behind).
+    assert_eq!(coordinator_ring(&coordinator).await, ring1);
+    assert_eq!(node_ring(&a).await, ring1);
+    let moving = keys_owned_by(&Ring::new(2, 32, [a.clone(), n.clone()]), &n, 1).remove(0);
+    let mut client = Client::connect(&a).await.unwrap();
+    assert_eq!(client.command(["SET".to_string(), moving, "w".into()]).await.unwrap(), Frame::ok());
+    assert!(status(&coordinator).await.ends_with("change: none\n"));
+}
+
+#[tokio::test]
+async fn test_remove_node_aborts_when_the_leaving_node_is_down() {
+    let a = start_node().await;
+    let dead = dead_addr().await;
+    // Built by hand: startup would refuse a dead node.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = listener.local_addr().unwrap().to_string();
+    let ring1 = Ring::new(1, 32, [a.clone(), dead.clone()]);
+    nodes::push_ring(&a, &ring1).await.unwrap();
+    tokio::spawn(server::run(listener, Arc::new(Coordinator::new(ring1.clone()))));
+
+    match ask(&coordinator, &["REMOVENODE", &dead]).await {
+        Frame::Error(e) => {
+            assert!(e.contains("aborted, ring stays at epoch 1: freeze failed on"), "{e}");
+            assert!(e.contains(&dead), "{e}");
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert_eq!(coordinator_ring(&coordinator).await, ring1);
+    assert_eq!(node_ring(&a).await, ring1);
+}
+
+/// Helper: a "node" that answers PING but never answers anything else, like a
+/// destination on a very slow network.
+async fn start_silent_node() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 4096];
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        return;
+                    }
+                    if buf[..n].windows(4).any(|w| w == b"PING") {
+                        let _ = socket.write_all(b"+PONG\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn test_a_slow_copy_is_waited_for_and_blocks_a_second_change() {
+    let a = start_node().await;
+    let slow = start_silent_node().await;
+    let ring1 = Ring::new(1, 32, [a.clone()]);
+    let coordinator = start_coordinator(ring1.clone()).await;
+    write_keys(&ring1, 20).await;
+
+    let change = {
+        let (coordinator, slow) = (coordinator.clone(), slow.clone());
+        tokio::spawn(async move { ask(&coordinator, &["ADDNODE", &slow]).await })
+    };
+    // Longer than any node timeout: the coordinator is still waiting.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(!change.is_finished());
+
+    let text = status(&coordinator).await;
+    assert!(text.contains(&format!("change: add-node {slow}: copying keys (0/")), "{text}");
+    // Keys moving to the slow node are frozen, the others still take writes.
+    let ring2 = Ring::new(2, 32, [a.clone(), slow.clone()]);
+    let mut client = Client::connect(&a).await.unwrap();
+    let moving = keys_owned_by(&ring2, &slow, 1).remove(0);
+    let staying = keys_owned_by(&ring2, &a, 1).remove(0);
+    assert_eq!(client.command(["SET".to_string(), moving, "w".into()]).await.unwrap(), Frame::error("TRYAGAIN"));
+    assert_eq!(client.command(["SET".to_string(), staying, "w".into()]).await.unwrap(), Frame::ok());
+
+    // One change at a time.
+    let other = start_node().await;
+    assert_eq!(ask(&coordinator, &["ADDNODE", &other]).await, Frame::error("ERR another ring change is in progress"));
+    assert_eq!(ask(&coordinator, &["REMOVENODE", &a]).await, Frame::error("ERR another ring change is in progress"));
+    change.abort();
+}

@@ -6,11 +6,12 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use common::{Client, Frame, Ring};
 use coordinator::{nodes, state::Coordinator};
-use router::ring_cache::RingCache;
+use router::{ring_cache::RingCache, session::DEFAULT_RETRY_BUDGET};
 use storage::{cluster::NodeView, db::Db};
 use tokio::net::TcpListener;
 
@@ -53,19 +54,21 @@ pub async fn start_coordinator(ring: Ring) -> String {
 /// does, and returns its address.
 pub async fn start_router(coordinator: &str) -> String {
     let ring = RingCache::connect(coordinator).await.unwrap();
-    serve_router(ring).await
+    serve_router(ring, DEFAULT_RETRY_BUDGET).await
 }
 
 /// Helper: starts a router that routes with `ring` and whose coordinator
-/// isn't running, so it can never learn a different ring.
+/// isn't running, so it can never learn a different ring. It gives up on a
+/// command after 1 s instead of 20 s, so tests where retrying can't help
+/// stay quick.
 pub async fn start_router_with_ring(ring: Ring) -> String {
-    serve_router(RingCache::new(dead_addr().await, ring)).await
+    serve_router(RingCache::new(dead_addr().await, ring), Duration::from_secs(1)).await
 }
 
-async fn serve_router(ring: RingCache) -> String {
+async fn serve_router(ring: RingCache, retry_budget: Duration) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    tokio::spawn(router::server::run(listener, Arc::new(ring)));
+    tokio::spawn(router::server::run(listener, Arc::new(ring), retry_budget));
     addr
 }
 

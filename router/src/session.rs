@@ -6,20 +6,33 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::{Frame, Ring};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 use crate::nodes::NodeClients;
 use crate::ring_cache::RingCache;
 
-/// How many times one command is retried after `-MOVED` before the router
-/// gives up and passes the `-MOVED` to the client.
-const MAX_RETRIES: u32 = 8;
+/// How long one command may keep being retried (after `-MOVED` or
+/// `-TRYAGAIN`) before the router gives up and passes the last error to the
+/// client, unless `--retry-budget-ms` says otherwise. Long on purpose: a slow
+/// migration can keep a key frozen for seconds, and any error a client sees
+/// fails an mrc-check run. Waiting is better than failing early, as long as
+/// it stays well under mrc-check's 30 s `--op-timeout`.
+pub const DEFAULT_RETRY_BUDGET: Duration = Duration::from_secs(20);
 
-/// Wait before retrying when a newer ring didn't help yet. Doubles each time,
-/// up to [`MAX_BACKOFF`]: 8 retries wait about 0.7s in total, far below the
-/// checker's 30s request timeout.
+/// Wait before retrying when there is nothing new to try yet (a frozen key,
+/// or a node or the coordinator still catching up). Doubles each time, up to
+/// [`MAX_BACKOFF`], so a long freeze costs a retry every 100 ms, not a busy loop.
 const FIRST_BACKOFF: Duration = Duration::from_millis(5);
-const MAX_BACKOFF: Duration = Duration::from_millis(200);
+const MAX_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Why a command has to be sent again.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    /// `-MOVED <epoch>`: the node doesn't own the key in its ring.
+    Moved(u64),
+    /// `-TRYAGAIN`: the key is frozen while it migrates.
+    TryAgain,
+}
 
 /// A command that goes to storage nodes, and so can meet a node whose ring
 /// differs from ours.
@@ -49,11 +62,13 @@ impl Routed<'_> {
 pub struct Session {
     ring: Arc<RingCache>,
     nodes: NodeClients,
+    /// How long one command may be retried, see [`DEFAULT_RETRY_BUDGET`].
+    retry_budget: Duration,
 }
 
 impl Session {
-    pub fn new(ring: Arc<RingCache>) -> Self {
-        Session { ring, nodes: NodeClients::new() }
+    pub fn new(ring: Arc<RingCache>, retry_budget: Duration) -> Self {
+        Session { ring, nodes: NodeClients::new(), retry_budget }
     }
 
     /// Runs one request and returns the reply to send back.
@@ -84,14 +99,19 @@ impl Session {
         }
     }
 
-    /// Runs `cmd` with our current ring. If a node answers `-MOVED <epoch>`,
-    /// our ring is out of date (or the node's is): refresh it from the
-    /// coordinator and run the command again.
+    /// Runs `cmd` with our current ring, and runs it again for as long as a
+    /// node says it did nothing yet, within the retry budget:
     ///
-    /// Retrying is safe even for writes: a node checks ownership before it
-    /// runs anything, so `-MOVED` means the command did nothing.
+    /// - `-MOVED <epoch>`: our ring is out of date (or the node's is). Get a
+    ///   newer ring from the coordinator and retry, at once if it is newer.
+    /// - `-TRYAGAIN`: the key is migrating. Wait and retry at the same node;
+    ///   the ring hasn't changed yet, so there is nothing to fetch. Once the
+    ///   migration is done, that node answers `-MOVED` instead.
+    ///
+    /// Retrying is safe even for writes: a node checks ownership and the
+    /// freeze before it runs anything, so both replies mean "did nothing".
     async fn route(&mut self, cmd: Routed<'_>) -> Frame {
-        let mut retries = 0;
+        let deadline = Instant::now() + self.retry_budget;
         let mut backoff = FIRST_BACKOFF;
         loop {
             let ring = self.ring.current();
@@ -99,26 +119,28 @@ impl Session {
                 Routed::Single { key, args } => self.forward(&ring, key, args).await,
                 Routed::Exists { keys } => self.exists(&ring, keys).await,
             };
-            let Some(node_epoch) = moved_epoch(&reply) else {
+            let Some(retry) = retry_reason(&reply) else {
                 return reply;
             };
-            if retries == MAX_RETRIES {
+            if Instant::now() >= deadline {
                 eprintln!(
-                    "giving up on {} after {retries} retries: still -MOVED {node_epoch} with ring epoch {}",
+                    "giving up on {} after {:?}: still {reply:?} with ring epoch {}",
                     cmd.describe(),
+                    self.retry_budget,
                     ring.epoch()
                 );
                 return reply;
             }
-            retries += 1;
 
-            let newer = self.ring.refresh(node_epoch).await;
-            if newer.epoch() == ring.epoch() {
-                // Nothing new to try yet: a node or the coordinator is still
-                // catching up. Give them a moment.
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+            if let Retry::Moved(node_epoch) = retry {
+                let newer = self.ring.refresh(node_epoch).await;
+                if newer.epoch() != ring.epoch() {
+                    continue; // something new to try right away
+                }
             }
+            // Nothing new to try yet: give the cluster a moment.
+            sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
 
@@ -172,12 +194,16 @@ async fn ask(nodes: &mut NodeClients, owner: &str, args: &[Bytes]) -> Frame {
     }
 }
 
-/// The epoch in a node's `-MOVED <epoch>` reply, or `None` for any other reply.
-fn moved_epoch(reply: &Frame) -> Option<u64> {
-    match reply {
-        Frame::Error(e) => e.strip_prefix("MOVED ")?.trim().parse().ok(),
-        _ => None,
+/// Whether a node's reply means the command did nothing and should be sent
+/// again: `-MOVED <epoch>` or `-TRYAGAIN`. `None` for any other reply.
+fn retry_reason(reply: &Frame) -> Option<Retry> {
+    let Frame::Error(e) = reply else {
+        return None;
+    };
+    if e == "TRYAGAIN" {
+        return Some(Retry::TryAgain);
     }
+    e.strip_prefix("MOVED ")?.trim().parse().ok().map(Retry::Moved)
 }
 
 fn no_nodes() -> Frame {
@@ -231,7 +257,8 @@ mod tests {
     use super::*;
 
     fn session() -> Session {
-        Session::new(Arc::new(RingCache::new("127.0.0.1:7000", Ring::new(1, 16, ["127.0.0.1:7001"]))))
+        let ring = RingCache::new("127.0.0.1:7000", Ring::new(1, 16, ["127.0.0.1:7001"]));
+        Session::new(Arc::new(ring), DEFAULT_RETRY_BUDGET)
     }
 
     async fn run(args: &[&str]) -> Frame {
@@ -277,11 +304,14 @@ mod tests {
     }
 
     #[test]
-    fn test_moved_epoch() {
-        assert_eq!(moved_epoch(&Frame::error("MOVED 7")), Some(7));
-        assert_eq!(moved_epoch(&Frame::error("MOVED x")), None);
-        assert_eq!(moved_epoch(&Frame::error("ERR MOVED 7")), None);
-        assert_eq!(moved_epoch(&Frame::Simple("MOVED 7".into())), None);
+    fn test_retry_reason() {
+        assert_eq!(retry_reason(&Frame::error("MOVED 7")), Some(Retry::Moved(7)));
+        assert_eq!(retry_reason(&Frame::error("TRYAGAIN")), Some(Retry::TryAgain));
+        assert_eq!(retry_reason(&Frame::error("MOVED x")), None);
+        assert_eq!(retry_reason(&Frame::error("ERR MOVED 7")), None);
+        assert_eq!(retry_reason(&Frame::error("ERR TRYAGAIN")), None);
+        assert_eq!(retry_reason(&Frame::Simple("MOVED 7".into())), None);
+        assert_eq!(retry_reason(&Frame::Simple("TRYAGAIN".into())), None);
     }
 
     #[tokio::test]

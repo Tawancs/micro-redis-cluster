@@ -37,6 +37,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ring.coordinator()
     );
 
-    server::run(listener, Arc::new(ring)).await;
+    server::run(listener, Arc::new(ring), args.retry_budget()).await;
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::slice;
 use common::frame::Frame;
 use crate::db::Db;
 use crate::cmd::command::Command;
-use crate::cluster::{SharedView, with_owned_keys};
+use crate::cluster::{SharedView, with_writable_keys};
 
 pub struct RPush {
     key: Bytes,
@@ -26,7 +26,7 @@ impl RPush {
 
     pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
         let Self { key, values } = self;
-        let result = with_owned_keys(view, slice::from_ref(&key), || db.rpush(current_db, key.clone(), values));
+        let result = with_writable_keys(view, slice::from_ref(&key), || db.rpush(current_db, key.clone(), values));
         match result.and_then(|r| r) {
             Ok(len) => Frame::Integer(len as i64),
             Err(e) => Frame::Error(e),

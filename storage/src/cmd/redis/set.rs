@@ -5,7 +5,7 @@ use std::slice;
 use crate::db::{Db};
 use common::frame::Frame;
 use crate::cmd::command::Command;
-use crate::cluster::{SharedView, with_owned_keys};
+use crate::cluster::{SharedView, with_writable_keys};
 
 #[derive(Debug)]
 pub struct Set {
@@ -27,7 +27,7 @@ impl Set {
 
     pub async fn execute(self, db: &Db, view: &SharedView, current_db: usize) -> Frame {
         let Set { key, value } = self;
-        match with_owned_keys(view, slice::from_ref(&key), || db.set(current_db, key.clone(), value)) {
+        match with_writable_keys(view, slice::from_ref(&key), || db.set(current_db, key.clone(), value)) {
             Ok(()) => Frame::Simple("OK".to_string()),
             Err(e) => Frame::Error(e),
         }

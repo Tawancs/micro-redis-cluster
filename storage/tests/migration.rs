@@ -1,0 +1,150 @@
+//! The migration commands on real nodes: freeze, import, migrate, and the
+//! final `MRC.SETRING` flip. Every node listens on a random port.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use common::{Client, Frame, Ring};
+use storage::{cluster::{NodeView, SharedView}, db::Db, server};
+use tokio::net::TcpListener;
+
+/// Another node in the ring. Nothing listens there; we only need its keys.
+const OTHER: &str = "127.0.0.1:1";
+
+/// A running storage node.
+struct Node {
+    addr: String,
+    view: SharedView,
+}
+
+impl Node {
+    /// Starts a node with an empty ring, like `storage --port 0`.
+    async fn start() -> Node {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let view = NodeView::shared(addr.to_string());
+        let db: Arc<Db> = Db::new();
+        tokio::spawn(server::run(listener, db, Arc::clone(&view)));
+        Node { addr: addr.to_string(), view }
+    }
+
+    async fn client(&self) -> Client {
+        Client::connect(&self.addr).await.unwrap()
+    }
+}
+
+/// Sends one command. Args are copied into Strings, so they can borrow locals.
+async fn send(client: &mut Client, args: &[&str]) -> Frame {
+    client.command(args.iter().map(|a| a.to_string())).await.unwrap()
+}
+
+/// `MRC.SETRING` / `MRC.FREEZE` arguments for `ring`, after the command name.
+fn ring_args(cmd: &str, ring: &Ring) -> Vec<String> {
+    let mut args = vec![cmd.to_string(), ring.epoch().to_string(), ring.vnodes().to_string()];
+    args.extend(ring.nodes().iter().cloned());
+    args
+}
+
+async fn send_ring(client: &mut Client, cmd: &str, ring: &Ring) -> Frame {
+    client.command(ring_args(cmd, ring)).await.unwrap()
+}
+
+/// The first `n` keys (key0, key1, ...) whose owner in `ring` is `addr`.
+fn keys_owned_by(ring: &Ring, addr: &str, n: usize) -> Vec<String> {
+    (0..)
+        .map(|i| format!("key{i}"))
+        .filter(|k| ring.is_owner(k.as_bytes(), addr))
+        .take(n)
+        .collect()
+}
+
+fn tryagain() -> Frame {
+    Frame::Error("TRYAGAIN".into())
+}
+
+fn is_err_starting(frame: &Frame, prefix: &str) -> bool {
+    matches!(frame, Frame::Error(e) if e.starts_with(prefix))
+}
+
+#[tokio::test]
+async fn test_freeze_refuses_writes_to_moving_keys_only() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    let old = Ring::new(1, 128, [a.addr.as_str()]);
+    let new = Ring::new(2, 128, [a.addr.as_str(), OTHER]);
+    send_ring(&mut client, "MRC.SETRING", &old).await;
+
+    let staying = &keys_owned_by(&new, &a.addr, 1)[0];
+    let moving = keys_owned_by(&new, OTHER, 3);
+    let (moving_str, moving_list, moving_new) = (&moving[0], &moving[1], &moving[2]);
+    send(&mut client, &["SET", staying, "s"]).await;
+    send(&mut client, &["SET", moving_str, "m"]).await;
+    send(&mut client, &["RPUSH", moving_list, "x", "y"]).await;
+
+    // Two of the keys we hold move away (moving_new doesn't exist yet).
+    assert_eq!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(2));
+
+    // Writes to moving keys wait, even for a key that doesn't exist yet:
+    // it would land in a range that is being handed over.
+    for args in [
+        &["SET", moving_str, "m2"][..],
+        &["LPUSH", moving_list, "z"],
+        &["RPUSH", moving_list, "z"],
+        &["SET", moving_new, "n"],
+    ] {
+        assert_eq!(send(&mut client, args).await, tryagain(), "{args:?}");
+    }
+
+    // Reads of moving keys still work, and nothing above changed them.
+    assert_eq!(send(&mut client, &["GET", moving_str]).await, Frame::bulk("m"));
+    assert_eq!(send(&mut client, &["LLEN", moving_list]).await, Frame::Integer(2));
+    assert_eq!(send(&mut client, &["EXISTS", moving_new]).await, Frame::Integer(0));
+
+    // Keys that stay are not affected at all.
+    assert_eq!(send(&mut client, &["SET", staying, "s2"]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["GET", staying]).await, Frame::bulk("s2"));
+}
+
+#[tokio::test]
+async fn test_unfreeze_gives_writes_back() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    let new = Ring::new(2, 128, [a.addr.as_str(), OTHER]);
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(1, 128, [a.addr.as_str()])).await;
+    let moving = &keys_owned_by(&new, OTHER, 1)[0];
+
+    send_ring(&mut client, "MRC.FREEZE", &new).await;
+    assert_eq!(send(&mut client, &["SET", moving, "v"]).await, tryagain());
+
+    // Abort: the change never happened, the ring is still epoch 1.
+    assert_eq!(send(&mut client, &["MRC.UNFREEZE"]).await, Frame::ok());
+    assert_eq!(send(&mut client, &["SET", moving, "v"]).await, Frame::ok());
+    assert_eq!(a.view.read().unwrap().epoch(), 1);
+
+    // Unfreezing twice is fine (the coordinator may retry).
+    assert_eq!(send(&mut client, &["MRC.UNFREEZE"]).await, Frame::ok());
+}
+
+#[tokio::test]
+async fn test_freeze_refuses_stale_rings_and_a_second_change() {
+    let a = Node::start().await;
+    let mut client = a.client().await;
+    send_ring(&mut client, "MRC.SETRING", &Ring::new(2, 128, [a.addr.as_str()])).await;
+
+    // Not newer than the current ring.
+    let same = Ring::new(2, 128, [a.addr.as_str(), OTHER]);
+    assert!(is_err_starting(&send_ring(&mut client, "MRC.FREEZE", &same).await, "ERR stale freeze"));
+
+    // The same freeze twice is a retry; a different one is a second change.
+    let new = Ring::new(3, 128, [a.addr.as_str(), OTHER]);
+    assert!(matches!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(_)));
+    assert!(matches!(send_ring(&mut client, "MRC.FREEZE", &new).await, Frame::Integer(_)));
+    let other = Ring::new(3, 128, [a.addr.as_str(), "127.0.0.1:2"]);
+    assert!(is_err_starting(&send_ring(&mut client, "MRC.FREEZE", &other).await, "ERR already frozen"));
+
+    // Bad arguments.
+    for args in [&["MRC.FREEZE"][..], &["MRC.FREEZE", "3"], &["MRC.FREEZE", "x", "128", "a:1"]] {
+        assert!(is_err_starting(&send(&mut client, args).await, "ERR"), "{args:?}");
+    }
+    assert!(is_err_starting(&send(&mut client, &["MRC.UNFREEZE", "x"]).await, "ERR"));
+}

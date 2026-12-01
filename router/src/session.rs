@@ -5,15 +5,17 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::{Frame, Ring};
 
+use crate::nodes::NodeClients;
+
 /// Per-client state. One per client connection.
 pub struct Session {
-    #[allow(dead_code)]
     ring: Arc<Ring>,
+    nodes: NodeClients,
 }
 
 impl Session {
     pub fn new(ring: Arc<Ring>) -> Self {
-        Session { ring }
+        Session { ring, nodes: NodeClients::new() }
     }
 
     /// Runs one request and returns the reply to send back.
@@ -30,10 +32,40 @@ impl Session {
         match name.as_str() {
             "PING" => ping(rest),
             "SELECT" => select(rest),
+            // Single-key commands: the key is always the first argument.
+            "GET" | "SET" | "LPUSH" | "RPUSH" | "LRANGE" | "LLEN" => match rest.first() {
+                Some(key) => self.forward(key, &args).await,
+                None => wrong_args(&name.to_lowercase()),
+            },
             // Nodes don't check ownership for these, and a client blocked on one
             // node can't be woken by a push that went to another. Refuse them.
             "BLPOP" | "BRPOP" => Frame::Error(format!("ERR {name} is not supported by the cluster")),
             _ => Frame::Error(format!("ERR unknown command '{name}'")),
+        }
+    }
+
+    /// Sends the whole command, unchanged, to the node that owns `key`, and
+    /// returns that node's reply unchanged. The node does the full argument
+    /// checking, so the router's errors and Redis's errors can't drift apart.
+    async fn forward(&mut self, key: &[u8], args: &[Bytes]) -> Frame {
+        let Some(owner) = self.ring.owner(key) else {
+            return Frame::error("ERR the cluster has no storage nodes");
+        };
+        match self.nodes.send(owner, args).await {
+            Ok(reply) => {
+                match &reply {
+                    // Our ring says `owner` has this key but the node disagrees,
+                    // so the nodes were given a different ring than this router.
+                    Frame::Error(e) if e.starts_with("MOVED ") => eprintln!(
+                        "{owner} replied -{e} for key {:?}; this router has ring epoch {}",
+                        String::from_utf8_lossy(key),
+                        self.ring.epoch()
+                    ),
+                    _ => {}
+                }
+                reply
+            }
+            Err(e) => Frame::Error(format!("ERR storage node {owner} is unavailable: {e}")),
         }
     }
 }
@@ -117,6 +149,12 @@ mod tests {
     #[tokio::test]
     async fn test_unknown_command() {
         assert_eq!(run(&["FLUSHALL"]).await, Frame::error("ERR unknown command 'FLUSHALL'"));
+    }
+
+    #[tokio::test]
+    async fn test_keyed_command_without_key() {
+        assert_eq!(run(&["GET"]).await, Frame::error("ERR wrong number of arguments for 'get' command"));
+        assert_eq!(run(&["lrange"]).await, Frame::error("ERR wrong number of arguments for 'lrange' command"));
     }
 
     #[tokio::test]

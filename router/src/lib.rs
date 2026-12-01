@@ -4,5 +4,6 @@
 
 pub mod cli;
 pub mod connection;
+pub mod nodes;
 pub mod server;
 pub mod session;

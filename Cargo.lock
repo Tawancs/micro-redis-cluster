@@ -246,6 +246,7 @@ dependencies = [
  "bytes",
  "clap",
  "common",
+ "storage",
  "tokio",
 ]
 

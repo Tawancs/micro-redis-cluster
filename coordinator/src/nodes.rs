@@ -1,6 +1,8 @@
-//! Talking to storage nodes: giving them the ring (`MRC.SETRING`) and asking
-//! how many keys they hold (`MRC.KEYCOUNT`).
+//! Talking to storage nodes: giving them the ring (`MRC.SETRING`), asking
+//! how many keys they hold (`MRC.KEYCOUNT`), and the migration commands that
+//! ADDNODE / REMOVENODE run (`MRC.FREEZE`, `MRC.MIGRATE`, `MRC.UNFREEZE`).
 
+use std::future::Future;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,19 +10,25 @@ use common::{Client, Frame, Ring};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
 
-/// How long one node gets to accept the connection and to answer.
+/// How long one node gets to accept the connection, and to answer the quick
+/// commands (SETRING, KEYCOUNT, PING). The migration commands only use it for
+/// the connection: their reply can take as long as it takes.
 const NODE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long startup keeps retrying nodes that aren't listening yet.
 const STARTUP_WAIT: Duration = Duration::from_secs(10);
 
-/// Why a node does not follow the ring we sent.
+/// Wait between [`push_until_done`] attempts: doubles from the first value up
+/// to the second.
+const RETRY_BACKOFF: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(1));
+
+/// Why a node didn't do what we asked (follow a ring, freeze, migrate...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushError {
     /// Couldn't connect, or no answer in time. Worth retrying.
     Unreachable(String),
-    /// The node answered with an error, e.g. it already follows a newer ring.
-    /// Retrying won't change its mind.
+    /// The node answered with an error, e.g. it already follows a newer ring,
+    /// or a MIGRATE whose destination refused a key. Retrying won't help.
     Refused(String),
 }
 
@@ -101,6 +109,105 @@ pub async fn push_initial(ring: &Ring) -> Result<(), String> {
         }
         pending = failures.into_iter().map(|(node, _)| node).collect();
         sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Sends `args` to `node` and waits for the reply, however long it takes.
+/// Only connecting has a time limit. Used for the migration commands: a
+/// MIGRATE that copies many keys over a slow network is slow, not failed,
+/// and giving up on it would abort a change that was going to succeed.
+async fn call_no_timeout(node: &str, args: Vec<Bytes>) -> Result<Frame, PushError> {
+    let mut client = match timeout(NODE_TIMEOUT, Client::connect(node)).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => return Err(PushError::Unreachable(e.to_string())),
+        Err(_) => return Err(PushError::Unreachable("connect timed out".into())),
+    };
+    match client.command(args).await {
+        Ok(Frame::Error(e)) => Err(PushError::Refused(e)),
+        Ok(reply) => Ok(reply),
+        Err(e) => Err(PushError::Unreachable(e.to_string())),
+    }
+}
+
+/// Checks that `node` is up and speaks RESP (`PING`), before ADDNODE starts
+/// freezing keys for it.
+pub async fn ping(node: &str) -> Result<(), PushError> {
+    match timeout(NODE_TIMEOUT, call_no_timeout(node, vec![Bytes::from_static(b"PING")])).await {
+        Ok(Ok(Frame::Simple(s))) if s == "PONG" => Ok(()),
+        Ok(Ok(other)) => Err(PushError::Refused(format!("unexpected reply {other:?}"))),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(PushError::Unreachable("timed out".into())),
+    }
+}
+
+/// `MRC.FREEZE <ring>`: step 1 of a change. Returns how many keys the node
+/// froze (the keys it will send in step 2).
+pub async fn freeze(node: &str, ring: &Ring) -> Result<u64, PushError> {
+    let mut args = vec![Bytes::from_static(b"MRC.FREEZE")];
+    args.extend(ring.to_args());
+    match call_no_timeout(node, args).await? {
+        Frame::Integer(n) if n >= 0 => Ok(n as u64),
+        other => Err(PushError::Refused(format!("unexpected reply {other:?}"))),
+    }
+}
+
+/// `MRC.MIGRATE`: step 2 of a change. `Ok` once the node has sent every
+/// frozen key to its new owner and each one acknowledged it.
+pub async fn migrate(node: &str) -> Result<(), PushError> {
+    match call_no_timeout(node, vec![Bytes::from_static(b"MRC.MIGRATE")]).await? {
+        Frame::Simple(s) if s == "OK" => Ok(()),
+        other => Err(PushError::Refused(format!("unexpected reply {other:?}"))),
+    }
+}
+
+/// `MRC.UNFREEZE`: undoes step 1 when a change is aborted before its commit
+/// point. Harmless on a node that isn't frozen.
+pub async fn unfreeze(node: &str) -> Result<(), PushError> {
+    match call_no_timeout(node, vec![Bytes::from_static(b"MRC.UNFREEZE")]).await? {
+        Frame::Simple(s) if s == "OK" => Ok(()),
+        other => Err(PushError::Refused(format!("unexpected reply {other:?}"))),
+    }
+}
+
+/// Runs `f` on every node at the same time and returns each node's result,
+/// sorted by node, so one slow node doesn't hold up the others.
+pub async fn on_all<T, F, Fut>(nodes: impl IntoIterator<Item = String>, f: F) -> Vec<(String, Result<T, PushError>)>
+where
+    T: Send + 'static,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<T, PushError>> + Send + 'static,
+{
+    let mut tasks = JoinSet::new();
+    for node in nodes {
+        let call = f(node.clone());
+        tasks.spawn(async move { (node, call.await) });
+    }
+    let mut results = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        results.push(joined.expect("node task panicked"));
+    }
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    results
+}
+
+/// [`push_ring`], retried until the node follows `ring`. Used after a change's
+/// commit point, where going back is not an option: SETRING is safe to repeat,
+/// so an unreachable or slow node just gets it again, with a growing pause.
+///
+/// Only a refusal is returned: the node follows a newer ring than `ring`,
+/// which can't happen while this coordinator is the only one changing it.
+pub async fn push_until_done(node: &str, ring: &Ring) -> Result<(), PushError> {
+    let (mut backoff, max_backoff) = RETRY_BACKOFF;
+    loop {
+        match push_ring(node, ring).await {
+            Ok(()) => return Ok(()),
+            Err(e @ PushError::Refused(_)) => return Err(e),
+            Err(e) => {
+                eprintln!("ring epoch {} not on {node} yet, {e}; retrying in {backoff:?}", ring.epoch());
+                sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
     }
 }
 

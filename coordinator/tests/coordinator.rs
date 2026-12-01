@@ -207,3 +207,62 @@ async fn test_cluster_ctl_fails_unless_the_change_finished() {
     assert!(!ok);
     assert!(err.contains("cannot reach the coordinator"), "{err}");
 }
+
+/// Helper: the first `n` keys (key0, key1, ...) that `ring` gives to `node`.
+fn keys_owned_by(ring: &Ring, node: &str, n: usize) -> Vec<String> {
+    (0..).map(|i| format!("key{i}")).filter(|k| ring.is_owner(k.as_bytes(), node)).take(n).collect()
+}
+
+#[tokio::test]
+async fn test_freeze_migrate_and_unfreeze_on_real_nodes() {
+    let (a, b) = (start_node().await, start_node().await);
+    let ring1 = Ring::new(1, 32, [a.clone()]);
+    nodes::push_ring(&a, &ring1).await.unwrap();
+    let mut client = Client::connect(&a).await.unwrap();
+    for i in 0..50 {
+        client.command(["SET".to_string(), format!("k{i}"), "v".to_string()]).await.unwrap();
+    }
+
+    // Epoch 2 adds B: every key B owns in it is frozen on A, then copied.
+    let ring2 = Ring::new(2, 32, [a.clone(), b.clone()]);
+    let moving = (0..50).filter(|i| ring2.is_owner(format!("k{i}").as_bytes(), &b)).count() as u64;
+    assert!(moving > 0);
+    assert_eq!(nodes::freeze(&a, &ring2).await, Ok(moving));
+    nodes::migrate(&a).await.unwrap();
+    assert_eq!(nodes::key_count(&b).await, Ok(moving as i64));
+
+    // Unfreezing gives A its writes back.
+    nodes::unfreeze(&a).await.unwrap();
+    let key = keys_owned_by(&ring2, &b, 1).remove(0);
+    assert_eq!(client.command(["SET".to_string(), key, "w".to_string()]).await.unwrap(), Frame::ok());
+}
+
+#[tokio::test]
+async fn test_migrate_needs_a_freeze_first() {
+    let a = start_node().await;
+    match nodes::migrate(&a).await {
+        Err(nodes::PushError::Refused(e)) => assert!(e.contains("not frozen"), "{e}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let dead = dead_addr().await;
+    assert!(matches!(nodes::freeze(&dead, &Ring::new(2, 32, [a])).await, Err(nodes::PushError::Unreachable(_))));
+}
+
+#[tokio::test]
+async fn test_push_until_done_waits_for_a_node_that_is_down() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let late = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let ring = Ring::new(3, 32, [late.clone()]);
+    let push = {
+        let (late, ring) = (late.clone(), ring.clone());
+        tokio::spawn(async move { nodes::push_until_done(&late, &ring).await })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let listener = TcpListener::bind(&late).await.unwrap();
+    tokio::spawn(storage::server::run(listener, Db::new(), NodeView::shared(late.clone())));
+
+    push.await.unwrap().unwrap();
+    assert_eq!(node_ring(&late).await, ring);
+}

@@ -30,3 +30,9 @@ rustc-ice-*.txt
 
 # Node logs and PID files from scripts/start-node.sh
 logs/
+
+# mrc-check histories when run by hand (scripts/check.sh writes to logs/checks/)
+mrc-history-*.jsonl
+
+# macOS Finder metadata
+.DS_Store

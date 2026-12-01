@@ -268,7 +268,7 @@ mod tests {
         let mine = Bytes::from(key_owned_by(view.read().unwrap().ring(), A));
         let theirs = Bytes::from(key_owned_by(view.read().unwrap().ring(), B));
 
-        assert_eq!(with_owned_keys(&view, &[mine.clone()], || "ran"), Ok("ran"));
+        assert_eq!(with_owned_keys(&view, std::slice::from_ref(&mine), || "ran"), Ok("ran"));
         assert_eq!(with_owned_keys(&view, &[mine, theirs], || "ran"), Err("MOVED 1".to_string()));
     }
 

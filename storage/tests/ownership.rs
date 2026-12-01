@@ -111,7 +111,7 @@ async fn test_setring_ignores_older_epochs_and_accepts_retries() {
 
     // Same epoch again (a coordinator retry): OK, nothing changes.
     assert_eq!(send(&mut client, &["MRC.SETRING", "2", "128", &me, OTHER]).await, Frame::ok());
-    assert_eq!(view.read().unwrap().ring().nodes(), [me.clone()]);
+    assert_eq!(view.read().unwrap().ring().nodes(), std::slice::from_ref(&me));
 
     // An older ring arriving late is refused and ignored.
     assert!(matches!(

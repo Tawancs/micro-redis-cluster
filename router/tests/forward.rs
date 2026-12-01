@@ -102,6 +102,27 @@ async fn test_node_errors_come_back_unchanged() {
 }
 
 #[tokio::test]
+async fn test_exists_counts_keys_across_nodes() {
+    let (nodes, ring, router) = cluster(3).await;
+    let mut client = Client::connect(&router).await.unwrap();
+
+    // One key on each node, so a single EXISTS has to ask all three.
+    let keys: Vec<String> = nodes.iter().map(|n| key_owned_by(&ring, n)).collect();
+    for key in &keys {
+        client.command(args(&["SET", key, "v"])).await.unwrap();
+    }
+
+    let mut request = vec!["EXISTS"];
+    request.extend(keys.iter().map(String::as_str));
+    request.push("nope");
+    assert_eq!(client.command(args(&request)).await.unwrap(), Frame::Integer(3));
+
+    // Duplicates count once per mention, as in Redis.
+    assert_eq!(client.command(args(&["EXISTS", &keys[0], &keys[0], &keys[1]])).await.unwrap(), Frame::Integer(3));
+    assert_eq!(client.command(args(&["EXISTS", "nope", "nada"])).await.unwrap(), Frame::Integer(0));
+}
+
+#[tokio::test]
 async fn test_moved_is_passed_back_to_the_client() {
     let a = start_node().await;
     let b = start_node().await;
@@ -116,6 +137,11 @@ async fn test_moved_is_passed_back_to_the_client() {
     let mut client = Client::connect(&router).await.unwrap();
     let key = key_owned_by(&router_ring, &b);
     assert_eq!(client.command(args(&["SET", &key, "v"])).await.unwrap(), Frame::error("MOVED 2"));
+
+    // EXISTS fails as a whole if one of its owners refuses: a partial count
+    // would be wrong.
+    let on_a = key_owned_by(&router_ring, &a);
+    assert_eq!(client.command(args(&["EXISTS", &on_a, &key])).await.unwrap(), Frame::error("MOVED 2"));
 }
 
 #[tokio::test]

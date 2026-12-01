@@ -1,5 +1,6 @@
 //! What the router does with each request from one client.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -37,6 +38,8 @@ impl Session {
                 Some(key) => self.forward(key, &args).await,
                 None => wrong_args(&name.to_lowercase()),
             },
+            "EXISTS" if rest.is_empty() => wrong_args("exists"),
+            "EXISTS" => self.exists(rest).await,
             // Nodes don't check ownership for these, and a client blocked on one
             // node can't be woken by a push that went to another. Refuse them.
             "BLPOP" | "BRPOP" => Frame::Error(format!("ERR {name} is not supported by the cluster")),
@@ -49,25 +52,71 @@ impl Session {
     /// checking, so the router's errors and Redis's errors can't drift apart.
     async fn forward(&mut self, key: &[u8], args: &[Bytes]) -> Frame {
         let Some(owner) = self.ring.owner(key) else {
-            return Frame::error("ERR the cluster has no storage nodes");
+            return no_nodes();
         };
-        match self.nodes.send(owner, args).await {
-            Ok(reply) => {
-                match &reply {
-                    // Our ring says `owner` has this key but the node disagrees,
-                    // so the nodes were given a different ring than this router.
-                    Frame::Error(e) if e.starts_with("MOVED ") => eprintln!(
-                        "{owner} replied -{e} for key {:?}; this router has ring epoch {}",
-                        String::from_utf8_lossy(key),
-                        self.ring.epoch()
-                    ),
-                    _ => {}
-                }
-                reply
-            }
-            Err(e) => Frame::Error(format!("ERR storage node {owner} is unavailable: {e}")),
-        }
+        ask(&mut self.nodes, &self.ring, owner, args).await
     }
+
+    /// `EXISTS k1 k2 ...`: the keys can live on different nodes, and each node
+    /// refuses the whole command if any key isn't its own. So we split the keys
+    /// by owner, send each owner one EXISTS with only its keys, and add up the
+    /// counts. A key given twice is sent twice and counted twice, as in Redis.
+    ///
+    /// If any node answers with an error (MOVED, or it's down), the whole
+    /// command fails: a count missing one node's keys would be wrong.
+    async fn exists(&mut self, keys: &[Bytes]) -> Frame {
+        // BTreeMap so nodes are always asked in the same order.
+        let mut by_owner: BTreeMap<&str, Vec<Bytes>> = BTreeMap::new();
+        for key in keys {
+            let Some(owner) = self.ring.owner(key) else {
+                return no_nodes();
+            };
+            by_owner.entry(owner).or_insert_with(|| vec![Bytes::from_static(b"EXISTS")]).push(key.clone());
+        }
+
+        let mut total = 0;
+        for (owner, args) in by_owner {
+            match ask(&mut self.nodes, &self.ring, owner, &args).await {
+                Frame::Integer(n) => total += n,
+                Frame::Error(e) => return Frame::Error(e),
+                other => return Frame::Error(format!("ERR unexpected EXISTS reply from {owner}: {other:?}")),
+            }
+        }
+        Frame::Integer(total)
+    }
+}
+
+/// Sends `args` to `owner` and returns its reply, or an error if the node
+/// can't be reached.
+async fn ask(nodes: &mut NodeClients, ring: &Ring, owner: &str, args: &[Bytes]) -> Frame {
+    match nodes.send(owner, args).await {
+        Ok(reply) => {
+            match &reply {
+                // Our ring says `owner` has this key but the node disagrees,
+                // so the nodes were given a different ring than this router.
+                Frame::Error(e) if e.starts_with("MOVED ") => eprintln!(
+                    "{owner} replied -{e} to {}; this router has ring epoch {}",
+                    describe(args),
+                    ring.epoch()
+                ),
+                _ => {}
+            }
+            reply
+        }
+        Err(e) => Frame::Error(format!("ERR storage node {owner} is unavailable: {e}")),
+    }
+}
+
+/// `GET "k"` style summary of a command for the log: name and first key.
+fn describe(args: &[Bytes]) -> String {
+    match args {
+        [name, key, ..] => format!("{} {:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(key)),
+        _ => format!("{args:?}"),
+    }
+}
+
+fn no_nodes() -> Frame {
+    Frame::error("ERR the cluster has no storage nodes")
 }
 
 /// A request must be an array of bulk strings (inline commands parse into one).
@@ -155,6 +204,11 @@ mod tests {
     async fn test_keyed_command_without_key() {
         assert_eq!(run(&["GET"]).await, Frame::error("ERR wrong number of arguments for 'get' command"));
         assert_eq!(run(&["lrange"]).await, Frame::error("ERR wrong number of arguments for 'lrange' command"));
+    }
+
+    #[tokio::test]
+    async fn test_exists_without_keys() {
+        assert_eq!(run(&["EXISTS"]).await, Frame::error("ERR wrong number of arguments for 'exists' command"));
     }
 
     #[tokio::test]

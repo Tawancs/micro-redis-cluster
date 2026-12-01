@@ -197,10 +197,11 @@ async fn test_cluster_ctl_fails_unless_the_change_finished() {
     let a = start_node().await;
     let coordinator = start_coordinator(Ring::new(1, 32, [a.clone()])).await;
 
-    // Not implemented yet, so it must not report success.
-    let (ok, _, err) = cluster_ctl(&["--coordinator", &coordinator, "add-node", "127.0.0.1:1"]).await;
+    // Nothing listens on the new node's address, so the change can't happen.
+    let missing = dead_addr().await;
+    let (ok, _, err) = cluster_ctl(&["--coordinator", &coordinator, "add-node", &missing]).await;
     assert!(!ok);
-    assert_eq!(err, "cluster-ctl: ERR ADDNODE is not implemented yet\n");
+    assert!(err.starts_with(&format!("cluster-ctl: ERR cannot add {missing}: unreachable")), "{err}");
 
     let dead = dead_addr().await;
     let (ok, _, err) = cluster_ctl(&["--coordinator", &dead, "status"]).await;
@@ -265,4 +266,78 @@ async fn test_push_until_done_waits_for_a_node_that_is_down() {
 
     push.await.unwrap().unwrap();
     assert_eq!(node_ring(&late).await, ring);
+}
+
+/// Helper: `ADDNODE` / `REMOVENODE` (or any command) on the coordinator.
+async fn ask(coordinator: &str, args: &[&str]) -> Frame {
+    let mut client = Client::connect(coordinator).await.unwrap();
+    client.command(args.iter().map(|a| a.to_string())).await.unwrap()
+}
+
+/// Helper: writes `n` string keys and `n` list keys, each to its owner in
+/// `ring`, and returns them with the value a GET or LRANGE should give back.
+async fn write_keys(ring: &Ring, n: usize) -> Vec<(String, Frame)> {
+    let mut written = Vec::new();
+    for i in 0..n {
+        let (s, l) = (format!("s{i}"), format!("l{i}"));
+        let mut owner = Client::connect(ring.owner(s.as_bytes()).unwrap()).await.unwrap();
+        assert_eq!(owner.command(["SET".into(), s.clone(), format!("v{i}")]).await.unwrap(), Frame::ok());
+        written.push((s, Frame::bulk(format!("v{i}"))));
+        let mut owner = Client::connect(ring.owner(l.as_bytes()).unwrap()).await.unwrap();
+        owner.command(["RPUSH".into(), l.clone(), "a".into(), format!("b{i}")]).await.unwrap();
+        written.push((l, Frame::Array(vec![Frame::bulk("a"), Frame::bulk(format!("b{i}"))])));
+    }
+    written
+}
+
+/// Helper: checks every key reads back from its owner in `ring`, and that the
+/// nodes hold exactly those keys between them (no copy left behind).
+async fn assert_all_keys_at_owners(ring: &Ring, written: &[(String, Frame)]) {
+    for (key, expected) in written {
+        let mut owner = Client::connect(ring.owner(key.as_bytes()).unwrap()).await.unwrap();
+        let reply = if key.starts_with('s') {
+            owner.command(["GET".to_string(), key.clone()]).await.unwrap()
+        } else {
+            owner.command(["LRANGE".to_string(), key.clone(), "0".into(), "-1".into()]).await.unwrap()
+        };
+        assert_eq!(&reply, expected, "{key}");
+    }
+    let mut total = 0;
+    for count in nodes::key_counts(ring.nodes()).await {
+        total += count.unwrap();
+    }
+    assert_eq!(total, written.len() as i64);
+}
+
+#[tokio::test]
+async fn test_add_node_and_remove_node_move_every_key() {
+    let (a, b, c) = (start_node().await, start_node().await, start_node().await);
+    let ring1 = Ring::new(1, 32, [a.clone(), b.clone()]);
+    let coordinator = start_coordinator(ring1.clone()).await;
+    let written = write_keys(&ring1, 100).await;
+
+    // Add C: its keys move to it, from both A and B.
+    let (ok, out, err) = cluster_ctl(&["--coordinator", &coordinator, "add-node", &c]).await;
+    assert!(ok, "{err}");
+    assert_eq!(out, format!("added {c}\n"));
+    let ring2 = Ring::new(2, 32, [a.clone(), b.clone(), c.clone()]);
+    assert_eq!(coordinator_ring(&coordinator).await, ring2);
+    for node in [&a, &b, &c] {
+        assert_eq!(node_ring(node).await, ring2);
+    }
+    assert!(nodes::key_count(&c).await.unwrap() > 0);
+    assert_all_keys_at_owners(&ring2, &written).await;
+
+    // Remove A: its keys go to B and C, and A ends up empty.
+    let (ok, out, err) = cluster_ctl(&["--coordinator", &coordinator, "remove-node", &a]).await;
+    assert!(ok, "{err}");
+    assert_eq!(out, format!("removed {a}\n"));
+    let ring3 = Ring::new(3, 32, [b.clone(), c.clone()]);
+    assert_eq!(coordinator_ring(&coordinator).await, ring3);
+    for node in [&a, &b, &c] {
+        assert_eq!(node_ring(node).await, ring3);
+    }
+    assert_eq!(nodes::key_count(&a).await, Ok(0));
+    assert_all_keys_at_owners(&ring3, &written).await;
+    assert!(status(&coordinator).await.ends_with("change: none\n"));
 }

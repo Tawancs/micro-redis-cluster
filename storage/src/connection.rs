@@ -3,7 +3,6 @@ use std::io::Cursor;
 use bytes::{BytesMut, Buf};
 use tokio::net::TcpStream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
-use tokio::time::{timeout, Duration}; 
 
 use crate::db::Db;
 use common::frame::{Frame, ParseError};
@@ -93,21 +92,18 @@ impl Connection {
             return false;
         }
  
-        let read_future = self.stream.read_buf(&mut self.buffer);
-
-        match timeout(Duration::from_secs(300), read_future).await {
-            Ok(Ok(0)) => {
+        // No idle timeout: a router keeps its connection to each node open,
+        // and a router paused with SIGSTOP may stay silent for minutes. If we
+        // hung up on it, it would wake to a dead connection for no reason.
+        match self.stream.read_buf(&mut self.buffer).await {
+            Ok(0) => {
                 println!("Client disconnected cleanly.");
                 false
             }
-            Ok(Ok(_bytes_read)) => true, // Data read successfully
-            Ok(Err(e)) => {
+            Ok(_bytes_read) => true, // Data read successfully
+            Err(e) => {
                 eprintln!("Socket read error: {:?}", e);
-                false 
-            }
-            Err(_) => {
-                println!("Connection timed out after 300s of inactivity. Disconnecting.");
-                false // Timeout occurred
+                false
             }
         }
     }

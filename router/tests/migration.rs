@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::{Client, Frame, Ring};
 
-use support::{args, cluster, dead_addr, key_owned_by};
+use support::{args, cluster, dead_addr, key_owned_by, start_coordinator, start_node, start_stale_router};
 
 /// Helper: sends a ring command (`MRC.FREEZE`, ...) straight to a node.
 async fn send_ring(node: &str, cmd: &'static str, ring: &Ring) -> Frame {
@@ -47,4 +47,42 @@ async fn test_write_to_a_frozen_key_waits_instead_of_failing() {
     assert!(started.elapsed() >= unfreeze_after);
     // Retried, not run twice.
     assert_eq!(client.command(args(&["LLEN", &moving])).await.unwrap(), Frame::Integer(1));
+}
+
+/// Helper: a "node" that reads each request and hangs up without answering,
+/// like a node that went away while the router was talking to it.
+async fn start_vanishing_node() -> String {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = socket.read(&mut buf).await;
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn test_router_refetches_the_ring_when_a_removed_node_is_gone() {
+    for gone in [dead_addr().await, start_vanishing_node().await] {
+        let a = start_node().await;
+        // The cluster is at a new epoch without `gone` (it was removed and
+        // shut down); the router still has a ring with it.
+        let old = Ring::new(1, 64, [a.clone(), gone.clone()]);
+        let new = Ring::new(2, 64, [a.clone()]);
+        let coordinator = start_coordinator(new).await;
+        let router = start_stale_router(&coordinator, old.clone()).await;
+
+        // No node can tell this router about epoch 2 with a -MOVED: the one
+        // it asks isn't there. It has to go and fetch the ring itself.
+        let mut client = Client::connect(&router).await.unwrap();
+        let key = key_owned_by(&old, &gone);
+        assert_eq!(client.command(args(&["SET", &key, "v"])).await.unwrap(), Frame::ok(), "{gone}");
+        assert_eq!(client.command(args(&["GET", &key])).await.unwrap(), Frame::bulk("v"));
+        let on_a = key_owned_by(&old, &a);
+        assert_eq!(client.command(args(&["EXISTS", &key, &on_a])).await.unwrap(), Frame::Integer(1));
+    }
 }

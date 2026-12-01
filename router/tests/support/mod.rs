@@ -65,6 +65,12 @@ pub async fn start_router_with_ring(ring: Ring) -> String {
     serve_router(RingCache::new(dead_addr().await, ring), Duration::from_secs(1)).await
 }
 
+/// Helper: starts a router that asks `coordinator` for rings, but starts
+/// with `ring`, as if it had been paused while the cluster moved on.
+pub async fn start_stale_router(coordinator: &str, ring: Ring) -> String {
+    serve_router(RingCache::new(coordinator, ring), DEFAULT_RETRY_BUDGET).await
+}
+
 async fn serve_router(ring: RingCache, retry_budget: Duration) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();

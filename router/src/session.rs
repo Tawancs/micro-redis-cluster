@@ -11,8 +11,8 @@ use tokio::time::{Instant, sleep};
 use crate::nodes::NodeClients;
 use crate::ring_cache::RingCache;
 
-/// How long one command may keep being retried (after `-MOVED` or
-/// `-TRYAGAIN`) before the router gives up and passes the last error to the
+/// How long one command may keep being retried (after `-MOVED`, `-TRYAGAIN`
+/// or a node that can't be reached) before the router gives up and passes the last error to the
 /// client, unless `--retry-budget-ms` says otherwise. Long on purpose: a slow
 /// migration can keep a key frozen for seconds, and any error a client sees
 /// fails an mrc-check run. Waiting is better than failing early, as long as
@@ -32,6 +32,21 @@ enum Retry {
     Moved(u64),
     /// `-TRYAGAIN`: the key is frozen while it migrates.
     TryAgain,
+    /// The node couldn't be reached, or the connection broke.
+    Unreachable,
+}
+
+/// A node on our ring that couldn't be reached (refused, reset, EOF).
+struct NodeDown {
+    node: String,
+    error: std::io::Error,
+}
+
+impl NodeDown {
+    /// What the client gets if retrying never helps.
+    fn into_reply(self) -> Frame {
+        Frame::Error(format!("ERR storage node {} is unavailable: {}", self.node, self.error))
+    }
 }
 
 /// A command that goes to storage nodes, and so can meet a node whose ring
@@ -107,20 +122,33 @@ impl Session {
     /// - `-TRYAGAIN`: the key is migrating. Wait and retry at the same node;
     ///   the ring hasn't changed yet, so there is nothing to fetch. Once the
     ///   migration is done, that node answers `-MOVED` instead.
+    /// - The node can't be reached: usually it was removed and shut down while
+    ///   this router was paused, so our ring is stale but no node will ever
+    ///   say `-MOVED` to us. Fetch the ring even without a newer epoch to ask
+    ///   for, and retry at the owner in it.
     ///
     /// Retrying is safe even for writes: a node checks ownership and the
     /// freeze before it runs anything, so both replies mean "did nothing".
+    /// A broken connection is safe too, by the migration protocol: a node is
+    /// only shut down after its remove-node finished, from then on it answers
+    /// `-MOVED` to everything, and nodes never close a router's connection
+    /// themselves. So a node that vanished never ran the command first. (A
+    /// node that crashes takes its keys with it; nothing can make that safe.)
     async fn route(&mut self, cmd: Routed<'_>) -> Frame {
         let deadline = Instant::now() + self.retry_budget;
         let mut backoff = FIRST_BACKOFF;
         loop {
             let ring = self.ring.current();
-            let reply = match cmd {
+            let result = match cmd {
                 Routed::Single { key, args } => self.forward(&ring, key, args).await,
                 Routed::Exists { keys } => self.exists(&ring, keys).await,
             };
-            let Some(retry) = retry_reason(&reply) else {
-                return reply;
+            let (retry, reply) = match result {
+                Ok(reply) => match retry_reason(&reply) {
+                    Some(retry) => (retry, reply),
+                    None => return reply,
+                },
+                Err(down) => (Retry::Unreachable, down.into_reply()),
             };
             if Instant::now() >= deadline {
                 eprintln!(
@@ -132,11 +160,13 @@ impl Session {
                 return reply;
             }
 
-            if let Retry::Moved(node_epoch) = retry {
-                let newer = self.ring.refresh(node_epoch).await;
-                if newer.epoch() != ring.epoch() {
-                    continue; // something new to try right away
-                }
+            let newer = match retry {
+                Retry::Moved(node_epoch) => Some(self.ring.refresh(node_epoch).await),
+                Retry::Unreachable => Some(self.ring.refetch(ring.epoch()).await),
+                Retry::TryAgain => None,
+            };
+            if newer.is_some_and(|newer| newer.epoch() != ring.epoch()) {
+                continue; // something new to try right away
             }
             // Nothing new to try yet: give the cluster a moment.
             sleep(backoff).await;
@@ -147,9 +177,9 @@ impl Session {
     /// Sends the whole command, unchanged, to the node that owns `key`, and
     /// returns that node's reply unchanged. The node does the full argument
     /// checking, so the router's errors and Redis's errors can't drift apart.
-    async fn forward(&mut self, ring: &Ring, key: &[u8], args: &[Bytes]) -> Frame {
+    async fn forward(&mut self, ring: &Ring, key: &[u8], args: &[Bytes]) -> Result<Frame, NodeDown> {
         let Some(owner) = ring.owner(key) else {
-            return no_nodes();
+            return Ok(no_nodes());
         };
         ask(&mut self.nodes, owner, args).await
     }
@@ -160,38 +190,35 @@ impl Session {
     /// counts. A key given twice is sent twice and counted twice, as in Redis.
     ///
     /// If any node answers with an error (MOVED, or it's down), the whole
-    /// command fails: a count missing one node's keys would be wrong. On
-    /// MOVED, [`Session::route`] runs it again from the start, which is fine
+    /// command fails: a count missing one node's keys would be wrong.
+    /// [`Session::route`] then runs it again from the start, which is fine
     /// because EXISTS changes nothing.
-    async fn exists(&mut self, ring: &Ring, keys: &[Bytes]) -> Frame {
+    async fn exists(&mut self, ring: &Ring, keys: &[Bytes]) -> Result<Frame, NodeDown> {
         // BTreeMap so nodes are always asked in the same order.
         let mut by_owner: BTreeMap<&str, Vec<Bytes>> = BTreeMap::new();
         for key in keys {
             let Some(owner) = ring.owner(key) else {
-                return no_nodes();
+                return Ok(no_nodes());
             };
             by_owner.entry(owner).or_insert_with(|| vec![Bytes::from_static(b"EXISTS")]).push(key.clone());
         }
 
         let mut total = 0;
         for (owner, args) in by_owner {
-            match ask(&mut self.nodes, owner, &args).await {
+            match ask(&mut self.nodes, owner, &args).await? {
                 Frame::Integer(n) => total += n,
-                Frame::Error(e) => return Frame::Error(e),
-                other => return Frame::Error(format!("ERR unexpected EXISTS reply from {owner}: {other:?}")),
+                Frame::Error(e) => return Ok(Frame::Error(e)),
+                other => return Ok(Frame::Error(format!("ERR unexpected EXISTS reply from {owner}: {other:?}"))),
             }
         }
-        Frame::Integer(total)
+        Ok(Frame::Integer(total))
     }
 }
 
-/// Sends `args` to `owner` and returns its reply, or an error if the node
-/// can't be reached.
-async fn ask(nodes: &mut NodeClients, owner: &str, args: &[Bytes]) -> Frame {
-    match nodes.send(owner, args).await {
-        Ok(reply) => reply,
-        Err(e) => Frame::Error(format!("ERR storage node {owner} is unavailable: {e}")),
-    }
+/// Sends `args` to `owner` and returns its reply (error replies included),
+/// or [`NodeDown`] if the node can't be reached.
+async fn ask(nodes: &mut NodeClients, owner: &str, args: &[Bytes]) -> Result<Frame, NodeDown> {
+    nodes.send(owner, args).await.map_err(|error| NodeDown { node: owner.to_string(), error })
 }
 
 /// Whether a node's reply means the command did nothing and should be sent

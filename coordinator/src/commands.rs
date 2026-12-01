@@ -3,9 +3,11 @@
 //! - `PING [message]`
 //! - `RING`: the current ring as `[epoch, vnodes, node...]`, the same shape
 //!   `MRC.SETRING` takes, so [`common::Ring::from_frame`] reads it back.
+//! - `SETRING <epoch> <vnodes> <node>...`: replace the ring by hand and push
+//!   it to the nodes, without moving keys. For tests only.
 
 use bytes::Bytes;
-use common::Frame;
+use common::{Frame, Ring};
 
 use crate::state::Coordinator;
 
@@ -24,7 +26,23 @@ pub async fn execute(coordinator: &Coordinator, request: Frame) -> Frame {
         "PING" => ping(rest),
         "RING" if rest.is_empty() => coordinator.ring().to_frame(),
         "RING" => wrong_args("ring"),
+        "SETRING" => set_ring(coordinator, rest).await,
         _ => Frame::Error(format!("ERR unknown command '{name}'")),
+    }
+}
+
+async fn set_ring(coordinator: &Coordinator, args: &[Bytes]) -> Frame {
+    if args.len() < 2 {
+        return wrong_args("setring");
+    }
+    let frames: Vec<Frame> = args.iter().cloned().map(Frame::Bulk).collect();
+    let ring = match Ring::from_args(&frames) {
+        Ok(ring) => ring,
+        Err(e) => return Frame::Error(format!("ERR {e}")),
+    };
+    match coordinator.set_ring(ring).await {
+        Ok(()) => Frame::ok(),
+        Err(e) => Frame::Error(e),
     }
 }
 
@@ -56,8 +74,6 @@ fn ping(args: &[Bytes]) -> Frame {
 
 #[cfg(test)]
 mod tests {
-    use common::Ring;
-
     use super::*;
 
     async fn run(coordinator: &Coordinator, args: &[&str]) -> Frame {

@@ -6,5 +6,6 @@
 
 pub mod cli;
 pub mod commands;
+pub mod nodes;
 pub mod server;
 pub mod state;

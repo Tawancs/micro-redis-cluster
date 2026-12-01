@@ -44,11 +44,11 @@ impl Connection {
                         Ok(cmd) => {
                             // A blocking command may wait a long time, so send
                             // the replies to earlier pipelined commands first.
-                            if matches!(cmd, Command::BlPop(_) | Command::BrPop(_)) {
-                                if let Err(e) = self.flush().await {
-                                    eprintln!("Client disconnected or fail to write response: {:?}", e);
-                                    return;
-                                }
+                            if matches!(cmd, Command::BlPop(_) | Command::BrPop(_))
+                                && let Err(e) = self.flush().await
+                            {
+                                eprintln!("Client disconnected or fail to write response: {:?}", e);
+                                return;
                             }
                             let is_exempt = cmd.is_exempt_from_session_lock();
                             let resp = cmd.execute(&db, &view, &mut self.current_db, self.is_new_session).await;

@@ -87,10 +87,10 @@ impl Db {
             return Ok(None);
         };
 
-        if let Some(RedisValue::List(list)) = entries.get(key) {
-            if list.is_empty() {
-                entries.remove(key);
-            }
+        if let Some(RedisValue::List(list)) = entries.get(key)
+            && list.is_empty()
+        {
+            entries.remove(key);
         }
         
         Ok(result)
@@ -117,12 +117,12 @@ impl Db {
             if let Some(waiters) = namespace.waiters.get_mut(&key) {
                 while let Some(waiter) = waiters.pop_front() {
                     // if None meant the waiter was already dropped, we skip it
-                    if let Some(tx) = waiter.lock().unwrap().take() {
-                        if tx.send((key.clone(), val.clone())).is_ok() {
-                            handed_off = true;
-                            hand_off_count += 1;
-                            break;
-                        }
+                    if let Some(tx) = waiter.lock().unwrap().take()
+                        && tx.send((key.clone(), val.clone())).is_ok()
+                    {
+                        handed_off = true;
+                        hand_off_count += 1;
+                        break;
                     }
                 }
                 if waiters.is_empty() {

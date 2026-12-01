@@ -17,7 +17,7 @@ impl Exists {
         // Check at least one key is provided
         keys.push(Command::require_arg(iter, "EXISTS", Command::extract_bytes)?);
 
-        while let Some(frame) = iter.next() {
+        for frame in iter.by_ref() {
             keys.push(Command::extract_bytes(frame)?);
         }
 
